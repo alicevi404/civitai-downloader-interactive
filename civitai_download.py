@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 
 from comfy_discovery import MODEL_CATEGORIES, discover_model_roots, suggest_category
+import comfy_extra_paths
 
 try:
     from tqdm import tqdm
@@ -826,6 +827,15 @@ def download(client, dirfd, version_id, file):
                 os.close(fd)
 
 
+def normalized_input_path(value):
+    if not isinstance(value, str) or not value:
+        raise SafeError('An existing path is required.')
+    expanded = os.path.expanduser(value)
+    if '..' in expanded.split('/'):
+        raise SafeError('Path cannot contain .. segments; enter an explicit path.')
+    return os.path.abspath(expanded)
+
+
 def ask_existing_directory(prompt):
     try:
         value = input(prompt).strip()
@@ -833,14 +843,13 @@ def ask_existing_directory(prompt):
         raise SafeError('Input ended; cancelled.') from None
     if not value:
         raise SafeError('No directory selected; cancelled.')
-    return os.path.abspath(os.path.expanduser(value))
+    return normalized_input_path(value)
 
 
 def select_models_root(token):
-    # Discovery is deliberately bounded and does not inspect external YAML or
-    # runtime overrides. A user must choose or enter the actual model root.
+    # Discovery is deliberately bounded and cannot see runtime overrides.
     roots = discover_model_roots()
-    print('Only common ComfyUI locations are checked; custom model paths are not read yet.')
+    print('Only common ComfyUI locations are checked; runtime overrides may differ.')
     if not roots:
         print('No standard ComfyUI model directory found in those locations.')
         return ask_existing_directory('Enter an existing model root: ')
@@ -853,17 +862,21 @@ def select_models_root(token):
     return str(selected)
 
 
+def open_exact_destination(path, token):
+    path = normalized_input_path(path)
+    try:
+        return safe_dir(path), path
+    except FileNotFoundError:
+        raise SafeError('Destination does not exist: %s' % clean_text(path, token, 4096)) from None
+
+
 def open_destination(models_dir, category, token):
     """Open the selected directory without following symlinks."""
     if category is None:
-        path = ask_existing_directory('Enter an existing destination directory: ')
-        try:
-            return safe_dir(path), path
-        except FileNotFoundError:
-            raise SafeError('Destination does not exist: %s' % clean_text(path, token, 4096)) from None
+        return open_exact_destination(ask_existing_directory('Enter an existing destination directory: '), token)
     if category not in MODEL_CATEGORIES:
         raise SafeError('Unknown destination category.')
-    root = os.path.abspath(os.path.expanduser(models_dir))
+    root = normalized_input_path(models_dir)
     try:
         basefd = safe_dir(root)
     except FileNotFoundError:
@@ -886,12 +899,133 @@ def open_destination(models_dir, category, token):
         raise
 
 
+def configured_path_sources(models_dir, comfy_dir, extra_configs):
+    """Find a standard config and any explicitly named configs, without executing them."""
+    root = normalized_input_path(models_dir)
+    if comfy_dir is not None:
+        install = normalized_input_path(comfy_dir)
+        if not (Path(install, 'main.py').is_file() and Path(install, 'folder_paths.py').is_file()):
+            raise SafeError('The ComfyUI directory does not contain the expected installation files.')
+    elif os.path.basename(root) == 'models':
+        candidate = os.path.dirname(root)
+        install = candidate if (Path(candidate, 'main.py').is_file() and
+                                Path(candidate, 'folder_paths.py').is_file()) else None
+    else:
+        install = None
+    sources = {}
+    if install is not None:
+        sources[os.path.join(install, 'extra_model_paths.yaml')] = False
+    for path in extra_configs:
+        path = normalized_input_path(path)
+        sources[path] = True
+    return list(sources.items())
+
+
+def check_other_known_paths(root, category, configured, selected, filename, token):
+    """Skip an exact-name collision in other accessible known category paths."""
+    if filename is None:
+        return
+    filename = filename_ok(filename, token)
+    canonical = comfy_extra_paths.ALIASES.get(category, category)
+    siblings = {
+        'text_encoders': ('text_encoders', 'clip'),
+        'diffusion_models': ('diffusion_models', 'unet'),
+        'controlnet': ('controlnet', 't2i_adapter'),
+    }.get(canonical, (category,))
+    candidates = [os.path.join(root, part) for part in siblings] + list(configured)
+    seen = {selected}
+    for path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            fd = safe_dir(path)
+        except (OSError, SafeError):
+            continue
+        try:
+            if exists_at(fd, filename):
+                raise SafeError('Filename already exists in another known model path; skipped: %s' %
+                                clean_text(path, token, 4096))
+        finally:
+            os.close(fd)
+
+
+def open_configured_destination(models_dir, category, sources, token, filename=None):
+    """Offer configured paths, then reopen the chosen path with safety checks."""
+    canonical = comfy_extra_paths.ALIASES.get(category, category)
+    configured = []
+    for path, required in sources:
+        try:
+            data = comfy_extra_paths.load_extra_model_paths(path)
+        except FileNotFoundError:
+            if required:
+                raise SafeError('A specified extra model-path configuration was not found.') from None
+            continue
+        except comfy_extra_paths.ConfigError as exc:
+            raise SafeError('Cannot read extra model paths: %s' % str(exc)) from None
+        except OSError:
+            raise SafeError('Cannot safely read an extra model-path configuration.') from None
+        configured.extend(data.get(canonical, []))
+    root = normalized_input_path(models_dir)
+    standard = os.path.join(root, category)
+    unique = {}
+    for path, preferred in configured:
+        if contains_token_or_unbounded_encoding(path, token):
+            raise SafeError('A configured path contains sensitive token content; refusing it.')
+        unique[path] = unique.get(path, False) or preferred
+    valid, rejected = [], []
+    for path, preferred in unique.items():
+        if path == standard:
+            continue
+        try:
+            fd = safe_dir(path)
+        except (OSError, SafeError):
+            rejected.append(path)
+        else:
+            os.close(fd)
+            valid.append((path, preferred))
+    if not valid and not rejected:
+        check_other_known_paths(root, category, unique, standard, filename, token)
+        return open_destination(models_dir, category, token)
+    print('Configured ComfyUI paths found for %s; choose where to save.' % category)
+    for path in rejected:
+        print('  Unavailable (missing, unsafe permissions or symlink): %s' % clean_text(path, token, 4096))
+    options = [('standard', standard, False)]
+    options.extend(('configured', path, preferred) for path, preferred in valid)
+    options.append(('manual', '', False))
+    def describe(item):
+        kind, path, preferred = item
+        if kind == 'manual':
+            return 'Enter another existing destination directory'
+        label = 'standard' if kind == 'standard' else ('configured, marked default' if preferred else 'configured')
+        return '%s (%s)' % (clean_text(path, token, 4096), label)
+    selected = choose(options, 'Destination paths:', describe)
+    if selected[0] == 'manual':
+        path = ask_existing_directory('Enter an existing destination directory: ')
+        check_other_known_paths(root, category, unique, path, filename, token)
+        return open_exact_destination(path, token)
+    check_other_known_paths(root, category, unique, selected[1], filename, token)
+    if selected[0] == 'standard':
+        return open_destination(models_dir, category, token)
+    return open_exact_destination(selected[1], token)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Download one selected Civitai model file safely.')
     parser.add_argument('--models-dir', help='Existing model root (otherwise check common ComfyUI locations)')
+    parser.add_argument('--comfy-dir', help='ComfyUI installation directory, for its default paths and configuration')
+    parser.add_argument('--extra-model-paths-config', action='append', default=[],
+                        help='Additional ComfyUI YAML configuration file; can be repeated')
+    parser.add_argument('--ignore-extra-paths', action='store_true',
+                        help='Do not read extra model-path configurations')
     args = parser.parse_args(argv)
+    if args.ignore_extra_paths and args.extra_model_paths_config:
+        parser.error('--ignore-extra-paths cannot be combined with --extra-model-paths-config')
     if tqdm is None:
         print('Error: tqdm is not installed; see the README for setup.', file=sys.stderr)
+        return 1
+    if comfy_extra_paths.yaml is None:
+        print('Error: PyYAML is not installed; see the README for setup.', file=sys.stderr)
         return 1
     try:
         token = obtain_token()
@@ -911,8 +1045,20 @@ def main(argv=None):
             print('File type is unclear; choose a destination explicitly.')
         selected = choose(options, 'Destination:', lambda x: x, default=default)
         category = None if selected == manual else selected
-        models_dir = (args.models_dir if args.models_dir is not None else select_models_root(token)) if category is not None else None
-        destfd, dest_path = open_destination(models_dir, category, token)
+        if category is None:
+            destfd, dest_path = open_destination(None, None, token)
+        else:
+            if args.models_dir is not None:
+                models_dir = args.models_dir
+            elif args.comfy_dir is not None:
+                models_dir = os.path.join(normalized_input_path(args.comfy_dir), 'models')
+            else:
+                models_dir = select_models_root(token)
+            sources = configured_path_sources(models_dir, args.comfy_dir, args.extra_model_paths_config)
+            if args.ignore_extra_paths:
+                print('Ignoring extra model paths at your request; verify the destination.')
+                sources = []
+            destfd, dest_path = open_configured_destination(models_dir, category, sources, token, file['name'])
         try:
             print('Destination: %s / %s' % (clean_text(dest_path, token, 4096), file['name']))
             print('Free space: %.2f GiB; 0.25 GiB is reserved.' % (available_bytes(destfd) / (1024 ** 3)))

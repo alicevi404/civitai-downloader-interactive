@@ -13,7 +13,7 @@ instructions that download the upstream script.
 ## Current baseline
 
 Python 3.10 or newer on Linux is required. For example, create a separate
-environment and install the pinned dependency with `uv`:
+environment and install the pinned dependencies with `uv`:
 
 ```bash
 uv venv .venv
@@ -42,10 +42,38 @@ destination directory. Enter accepts a displayed suggestion; an unknown type
 requires an explicit choice. For a model link without a version, the first
 listed version is suggested and can be changed.
 
-Discovery does **not** yet read `extra_model_paths.yaml`, runtime flags, or
-custom-node configuration. If ComfyUI uses different model paths, enter the
-correct existing root or destination manually. Locations are not remembered
-yet. A discovered folder is a suggestion, not proof of the running setup.
+When the chosen root is the standard `models` folder of a detected ComfyUI
+installation, the script also reads its `extra_model_paths.yaml` if present.
+To identify an installation in another location, or supply another config:
+
+```bash
+.venv/bin/python civitai_download.py --comfy-dir /path/to/ComfyUI
+.venv/bin/python civitai_download.py --models-dir /path/to/models --extra-model-paths-config /path/to/extra.yaml
+```
+
+The `--extra-model-paths-config` option can be repeated. Configured paths are
+read-only suggestions; when alternatives exist, choose the destination. Only
+existing configured directories that pass the ownership, permissions and
+no-symlink checks are selectable. Configuration files must also be reached
+without symlinks. YAML aliases, anchors and explicit tags are not supported;
+malformed or unsafe configs are refused. Only `$HOME` and `~` are expanded in
+`base_path` to avoid exposing other environment variables. That value comes
+from the downloader's environment, which may differ from ComfyUI's service.
+User-entered paths cannot contain `..` segments.
+
+If a configuration is unsupported, use `--ignore-extra-paths` and verify the
+destination yourself. This deliberately skips all configured extra paths.
+
+The script cannot discover ComfyUI's runtime flags or custom-node configuration
+automatically. Provide any additional config explicitly, or choose an existing
+destination manually. Locations are not remembered yet. A discovered folder is
+a suggestion, not proof of the running setup.
+
+Before saving to a chosen category, the script skips an exact filename already
+present in another accessible known directory for that category. It cannot
+check paths it cannot read, paths it was not told about, or later changes.
+An exact manually entered directory without a category is not compared with
+other ComfyUI paths. Check the running ComfyUI configuration when in doubt.
 
 A hidden token prompt defaults to memory-only storage. Optional local token
 storage is plaintext in a user-only configuration directory. Never put tokens
@@ -64,8 +92,7 @@ the file is checked before it is saved. Non-terminal output uses plain updates.
 
 ## Planned, not yet implemented
 
-Reading configured extra model paths, saved preferences, multiple-link queues,
-`--nsfw` and interactive NSFW mode, trigger words and license display, and
-keeping completed-download state outside model folders. Until implemented and
-tested, none of these is available in the new script. Use the existing working
-installation if you depend on it.
+Saved preferences, multiple-link queues, `--nsfw` and interactive NSFW mode,
+trigger words and license display, and keeping completed-download state outside
+model folders. Until implemented and tested, none of these is available in the
+new script. Use the existing working installation if you depend on it.

@@ -87,7 +87,7 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertEqual(cli.select_models_root(fixtures.TOKEN), expected)
                 self.assertIn('(suggested)', output.getvalue())
                 self.assertIn(str(root), output.getvalue())
-                self.assertIn('custom model paths are not read yet', output.getvalue())
+                self.assertIn('runtime overrides may differ', output.getvalue())
 
     def test_multiple_roots_have_no_silent_default(self):
         roots = [self.home / 'first/models', self.home / 'second/models']

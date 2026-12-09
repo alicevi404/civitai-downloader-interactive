@@ -13,7 +13,10 @@ MODEL_CATEGORIES = (
     'checkpoints', 'loras', 'vae', 'embeddings', 'controlnet',
     'upscale_models', 'text_encoders', 'clip', 'clip_vision',
     'diffusion_models', 'unet', 'hypernetworks', 'style_models',
-    'model_patches', 'audio_encoders',
+    'model_patches', 'audio_encoders', 'vae_approx', 'latent_upscale_models',
+    'gligen', 'photomaker', 'classifiers', 'background_removal',
+    'frame_interpolation', 'geometry_estimation', 'optical_flow', 'detection',
+    'configs',
 )
 
 MODEL_TYPE_HINTS = {
