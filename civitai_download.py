@@ -27,6 +27,13 @@ import warnings
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 
+try:
+    from tqdm import tqdm
+except ModuleNotFoundError as exc:
+    if exc.name != 'tqdm':
+        raise
+    tqdm = None
+
 API_HOST = 'civitai.com'
 API_BASE = 'https://civitai.com/api/v1/'
 TIMEOUT = 30
@@ -605,6 +612,8 @@ def room_check(dirfd, additional):
 
 
 def download(client, dirfd, version_id, file):
+    if tqdm is None:
+        raise SafeError('tqdm is not installed; see the README for setup.')
     name = filename_ok(file.get('name'), client.token)
     reject_archive(file)
     file_id = positive_id(file.get('id'))
@@ -720,42 +729,52 @@ def download(client, dirfd, version_id, file):
                 room_check(dirfd, 0)
             os.lseek(pfd, offset, os.SEEK_SET)
             received = 0
-            print('Downloading%s...' % (' (resuming)' if offset else ''))
+            print('Downloading%s: %s' % (' (resuming)' if offset else '',
+                                       clean_text(name, client.token, 220)), flush=True)
+            # The bar tracks transferred bytes, not the subsequent verification.
+            # Keep occasional plain text updates when stderr is not a terminal.
+            interactive = sys.stderr.isatty()
             last_progress = time.monotonic()
-            while True:
-                block = response.read(CHUNK)
-                if not block:
-                    break
-                if expected_transfer is not None and received + len(block) > expected_transfer:
-                    raise SafeError('Download response exceeded the declared length.')
-                room_check(dirfd, len(block))
-                view = memoryview(block)
-                while view:
-                    n = os.write(pfd, view)
-                    if not n:
-                        raise OSError('Short write')
-                    view = view[n:]
-                received += len(block)
-                digest.update(block)
-                # A crash before the atomic checkpoint results in a safe refusal.
-                os.fsync(pfd)
-                state.update(offset=offset + received, prefix_sha256=digest.hexdigest())
-                mfd = write_state(dirfd, meta, mfd, state, client.token)
-                check_archive_fd(pfd)
-                now = time.monotonic()
-                if now - last_progress >= 5:
-                    done_mib = (offset + received) / (1024 ** 2)
-                    if total is None:
-                        print('Downloaded %.1f MiB...' % done_mib, flush=True)
-                    else:
-                        print('Downloaded %.1f / %.1f MiB...' % (done_mib, total / (1024 ** 2)), flush=True)
-                    last_progress = now
+            with tqdm(total=total, initial=offset, desc=clean_text(name, client.token, 220),
+                      unit='B', unit_scale=True, unit_divisor=1024,
+                      dynamic_ncols=True, disable=not interactive) as progress:
+                while True:
+                    block = response.read(CHUNK)
+                    if not block:
+                        break
+                    if expected_transfer is not None and received + len(block) > expected_transfer:
+                        raise SafeError('Download response exceeded the declared length.')
+                    room_check(dirfd, len(block))
+                    view = memoryview(block)
+                    while view:
+                        n = os.write(pfd, view)
+                        if not n:
+                            raise OSError('Short write')
+                        view = view[n:]
+                    received += len(block)
+                    digest.update(block)
+                    # A crash before the atomic checkpoint results in a safe refusal.
+                    os.fsync(pfd)
+                    state.update(offset=offset + received, prefix_sha256=digest.hexdigest())
+                    mfd = write_state(dirfd, meta, mfd, state, client.token)
+                    check_archive_fd(pfd)
+                    progress.update(len(block))
+                    if not interactive:
+                        now = time.monotonic()
+                        if now - last_progress >= 5:
+                            done_mib = (offset + received) / (1024 ** 2)
+                            if total is None:
+                                print('Downloaded %.1f MiB...' % done_mib, flush=True)
+                            else:
+                                print('Downloaded %.1f / %.1f MiB...' % (done_mib, total / (1024 ** 2)), flush=True)
+                            last_progress = now
             if expected_transfer is not None and received != expected_transfer:
                 raise SafeError('Download was shorter than the declared response length.')
             if total is not None and offset + received != total:
                 raise SafeError('Download length does not match the total.')
 
         # Re-read the open file, rather than relying solely on the rolling hash.
+        print('Verifying downloaded file...', flush=True)
         check_archive_fd(pfd)
         verified, size = hash_fd(pfd)
         if size == 0:
@@ -802,6 +821,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Download one selected Civitai model file safely.')
     parser.add_argument('--models-dir', required=True, help='Existing model root containing checkpoints, loras and vae')
     args = parser.parse_args(argv)
+    if tqdm is None:
+        print('Error: tqdm is not installed; see the README for setup.', file=sys.stderr)
+        return 1
     try:
         token = obtain_token()
         model_id, version_id = parse_model_input(input('Model page URL or numeric MODEL VERSION ID: '))

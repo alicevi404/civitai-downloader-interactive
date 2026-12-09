@@ -12,17 +12,19 @@ instructions that download the upstream script.
 
 ## Current baseline
 
-Python 3.10 or newer on Linux is required. Run the offline tests from the
-repository root:
+Python 3.10 or newer on Linux is required. For example, create a separate
+environment and install the pinned dependency with `uv`:
 
 ```bash
-python -m unittest discover -s tests -v
+uv venv .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
 To experiment, point the script at an **existing** model root you own:
 
 ```bash
-python civitai_download.py --models-dir /path/to/comfyui/models
+.venv/bin/python civitai_download.py --models-dir /path/to/comfyui/models
 ```
 
 A hidden token prompt defaults to memory-only storage. Optional local token
@@ -35,10 +37,15 @@ Partial downloads and their safety state can remain in the destination, along
 with a lock file. The destination must be user-owned, not group/world-writable,
 and its path cannot contain symlinks.
 
+The terminal progress bar shows the filename, transferred bytes, speed and
+elapsed time. It shows a percentage and estimated remaining time when the
+server provides a total size. A complete bar means transfer is complete;
+the file is checked before it is saved. Non-terminal output uses plain updates.
+
 ## Planned, not yet implemented
 
 ComfyUI path detection and broader model types, multiple-link queues,
 `--nsfw` and interactive NSFW mode, saved preferences, trigger words and license
-display, `tqdm` progress, and keeping completed-download state outside model
+display, and keeping completed-download state outside model
 folders. Until implemented and tested, none of these is available in the new
 script. Use the existing working installation if you depend on it.
