@@ -1,67 +1,44 @@
-# Python script to download models from CivitAI using an API key
+# Civitai Downloader Interactive
 
-## Getting Started
+A work-in-progress, ComfyUI-first command-line downloader for Linux. This fork
+is based on [ashleykleynhans/civitai-downloader](https://github.com/ashleykleynhans/civitai-downloader),
+including upstream commit `a95f91dc4de050696e0ec2405e3ae5c57e5faacf`. It is
+licensed under GPL-3.0; see [LICENSE](LICENSE).
 
-This script requires a [CivitAI](https://civitai.com/user/account)
-API key.  You can create the API key as follows:
+This development baseline is not a finished release. `civitai_download.py` is
+the newer interactive downloader; the original `download.py` remains for
+reference and does not include its safety checks. Do not use old installation
+instructions that download the upstream script.
 
-1. Log into [CivitAI](https://civitai.com).
-2. Go to the [Manage Account](https://civitai.com/user/account) page.
-3. Scroll down to the `API Keys` section, close to the bottom of the page.
-4. Click the `+ Add API key` button to create a new API key.
-5. Give the API key a name and click the `Save` button.
-6. You will then use your newly created API key with this script.
+## Current baseline
 
-## Installation
-
-```bash
-curl -L https://raw.githubusercontent.com/ashleykleynhans/civitai-downloader/main/download.py -o /usr/local/bin/download-model
-chmod +x /usr/local/bin/download-model
-```
-
-> [!NOTE]
-> This assumes you are using RunPod and logged in as `root`
-> user.  If not, the installation commands should be prefixed
-> with `sudo`.
-
-> [!IMPORTANT]
-> It is important to ensure that you use the **DOWNLOAD** link
-> and not the link to the model page in CivitAI.
-> You can get the model id even from CivitAI main url. Eg. `https://civitai.com/models/1234567?modelVersionId=46846` the model_id will be `46846`
-
-## Usage
+Python 3.10 or newer on Linux is required. Run the offline tests from the
+repository root:
 
 ```bash
-download-model [MODEL_ID] [DESTINATION] [--nsfw]
+python -m unittest discover -s tests -v
 ```
 
-> [!NOTE]
-> By default, only SFW content is downloaded. Use the `--nsfw` flag to allow NSFW content.
-
-To download to the current directory:
+To experiment, point the script at an **existing** model root you own:
 
 ```bash
-download-model 46846 .
+python civitai_download.py --models-dir /path/to/comfyui/models
 ```
 
-To download to a different directory:
+A hidden token prompt defaults to memory-only storage. Optional local token
+storage is plaintext in a user-only configuration directory. Never put tokens
+in the repository. Check the version, file and destination before confirming.
+The script refuses to overwrite a final file, checks transfers and verifies a
+published SHA-256 when available. A matching hash does not prove a model is
+safe. Archive downloads are refused and nothing is extracted or loaded.
+Partial downloads and their safety state can remain in the destination, along
+with a lock file. The destination must be user-owned, not group/world-writable,
+and its path cannot contain symlinks.
 
-```bash
-download-model 46846 /workspace/stable-diffusion-webui/models/Stable-diffusion
-```
+## Planned, not yet implemented
 
-To download NSFW content:
-
-```bash
-download-model 46846 . --nsfw
-```
-
-## Community and Contributing
-
-Pull requests and issues on [GitHub](https://github.com/ashleykleynhans/civitai-downloader)
-are welcome. Bug fixes and new features are encouraged.
-
-## Appreciate my work?
-
-<a href="https://www.buymeacoffee.com/ashleyk" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" style="height: 60px !important;width: 217px !important;" ></a>
-
+ComfyUI path detection and broader model types, multiple-link queues,
+`--nsfw` and interactive NSFW mode, saved preferences, trigger words and license
+display, `tqdm` progress, and keeping completed-download state outside model
+folders. Until implemented and tested, none of these is available in the new
+script. Use the existing working installation if you depend on it.

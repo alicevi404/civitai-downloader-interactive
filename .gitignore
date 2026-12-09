@@ -1,3 +1,17 @@
 venv
 .idea
 *.safetensors
+
+# Local Python and download state
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.part
+*.part.meta
+*.part.lock
+.civitai-meta-*.tmp
+
+# Local token file, if created in the repository by mistake
+token

@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""Interactive Civitai downloader, adapted from ashleykleynhans/civitai-downloader.
+
+Upstream: https://github.com/ashleykleynhans/civitai-downloader, commit
+ a95f91dc4de050696e0ec2405e3ae5c57e5faacf; distributed under GPL-3.0.
+See upstream/LICENSE in the source project, or LICENSE in an installed copy,
+for the complete license. This adaptation is also GPL-3.0; no warranty.
+This adaptation was modified on 9 December 2026.
+"""
+import argparse
+import fcntl
+import getpass
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import ssl
+import stat
+import sys
+import time
+import unicodedata
+import warnings
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
+
+API_HOST = 'civitai.com'
+API_BASE = 'https://civitai.com/api/v1/'
+TIMEOUT = 30
+MAX_REDIRECTS = 5
+MAX_METADATA = 4 * 1024 * 1024
+MAX_DECODE_ROUNDS = 16
+CHUNK = 1024 * 1024
+HEADROOM = 256 * 1024 * 1024
+USER_AGENT = 'civitai-downloader-interactive-dev/0.1'
+DENY_IP_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
+    '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
+    '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24',
+    '192.88.99.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24',
+    '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4',
+    '64:ff9b::/96', '64:ff9b:1::/48', '100::/64', '2001::/23',
+    '2001:db8::/32', '2002::/16', '3fff::/20', 'fc00::/7',
+    'fe80::/10', 'ff00::/8'))
+
+
+class SafeError(Exception):
+    """Messages must be non-sensitive; interpolate only sanitized values."""
+
+
+def contains_token_or_unbounded_encoding(value, token):
+    # This detects literal and repeatedly percent-encoded tokens, not every
+    # possible transformation or indirect disclosure of a secret.
+    candidate = value
+    for _ in range(MAX_DECODE_ROUNDS + 1):
+        if token and token in candidate:
+            return True
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            return False
+        candidate = decoded
+    return True
+
+
+def valid_url(url, initial=False, token=None):
+    if not isinstance(url, str) or len(url) > 16384 or any(ord(c) < 32 or ord(c) == 127 for c in url):
+        raise SafeError('Invalid HTTPS address.')
+    if contains_token_or_unbounded_encoding(url, token):
+        raise SafeError('An address contains a token or excessive nested encoding; refusing it.')
+    try:
+        p = urlsplit(url)
+        host = p.hostname
+        port = p.port
+        if (p.scheme.lower() != 'https' or not host or p.username is not None or
+                p.password is not None or p.fragment or port not in (None, 443)):
+            raise ValueError
+        host = host.encode('idna').decode('ascii').lower()
+        if host.endswith('.') or '%' in host or any(c.isspace() for c in host):
+            raise ValueError
+        if initial and (host != API_HOST or p.netloc.lower() not in (API_HOST, API_HOST + ':443')):
+            raise ValueError
+        if not p.path.startswith('/') and p.path:
+            raise ValueError
+        path = urlunsplit(('', '', p.path or '/', p.query, ''))
+        return host, path
+    except (ValueError, UnicodeError):
+        raise SafeError('Invalid or disallowed HTTPS address.') from None
+
+
+def public_ip(address):
+    try:
+        ip = ipaddress.ip_address(address)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return (ip.is_global and not (ip.is_multicast or ip.is_unspecified or ip.is_reserved or ip.is_loopback or ip.is_link_local)
+                and not any(ip.version == net.version and ip in net for net in DENY_IP_NETWORKS))
+    except ValueError:
+        return False
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Resolve once, connect only to a checked address, then verify TLS for host."""
+    def connect(self):
+        addresses = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+        last = None
+        for family, kind, proto, _canon, sockaddr in addresses:
+            if not public_ip(sockaddr[0]):
+                continue
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(self.timeout)
+                sock.connect(sockaddr)  # numeric result already checked; never resolve again
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                return
+            except (OSError, ssl.SSLError) as exc:
+                last = exc
+                sock.close()
+        raise OSError('No validated public address could be connected') from last
+
+
+class SecureClient:
+    def __init__(self, token, connection_factory=None):
+        self.token = token
+        self.connection_factory = connection_factory or PinnedHTTPSConnection
+        # create_default_context() honors SSLKEYLOGFILE, which would leak TLS
+        # session secrets. PROTOCOL_TLS_CLIENT verifies certificates/hostnames.
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.context.load_default_certs()
+
+    def open_metadata(self, url):
+        return self.open(url, metadata=True)
+
+    def open(self, url, headers=None, *, metadata=False):
+        # Every initial API/file URL must be on exactly civitai.com. No proxy is used.
+        valid_url(url, initial=True, token=self.token)
+        forwarded = {}
+        for key, value in (headers or {}).items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise SafeError('Invalid request header.')
+            lower = key.lower()
+            if lower in forwarded or lower not in ('range', 'if-range'):
+                raise SafeError('Disallowed request header.')
+            if (contains_token_or_unbounded_encoding(value, self.token) or
+                    (lower == 'range' and not re.fullmatch(r'bytes=[0-9]{1,20}-', value)) or
+                    (lower == 'if-range' and not safe_etag(value, self.token))):
+                raise SafeError('Invalid request header.')
+            forwarded[lower] = value
+        send_auth = True
+        for hop in range(MAX_REDIRECTS + 1):
+            host, path = valid_url(url, initial=(metadata or hop == 0), token=self.token)
+            if host != API_HOST:
+                send_auth = False  # permanently strip, even if a later hop returns
+            reqheaders = {'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity'}
+            for key, value in forwarded.items():
+                reqheaders['Range' if key == 'range' else 'If-Range'] = value
+            if send_auth:
+                reqheaders['Authorization'] = 'Bearer ' + self.token
+            elif any(contains_token_or_unbounded_encoding(value, self.token) for value in reqheaders.values()):
+                raise SafeError('A request header appears to contain the token; refusing it.')
+            conn = self.connection_factory(host, 443, timeout=TIMEOUT, context=self.context)
+            try:
+                conn.request('GET', path, headers=reqheaders)
+                response = conn.getresponse()
+                if response.status not in (301, 302, 303, 307, 308):
+                    return ConnectionResponse(response, conn, hashlib.sha256(url.encode('utf-8')).hexdigest())
+                location = response.getheader('Location')
+                response.close()
+                conn.close()
+                if not location or hop == MAX_REDIRECTS:
+                    raise SafeError('Invalid redirect or redirect limit exceeded.')
+                url = urljoin(url, location)
+                valid_url(url, initial=metadata, token=self.token)
+            except Exception:
+                conn.close()
+                raise
+        raise SafeError('Redirect limit exceeded.')
+
+
+class ConnectionResponse:
+    def __init__(self, response, connection, final_url_sha256):
+        self.response, self.connection = response, connection
+        self.status = response.status
+        self.final_url_sha256 = final_url_sha256
+    def getheader(self, key):
+        return self.response.getheader(key)
+    def read(self, size=-1):
+        return self.response.read(size)
+    def close(self):
+        self.response.close()
+        self.connection.close()
+
+
+def content_length(response):
+    value = response.getheader('Content-Length')
+    if value is None:
+        return None
+    if not re.fullmatch(r'[0-9]{1,20}', value):
+        raise SafeError('Invalid response length.')
+    return int(value)
+
+
+def check_encoding(response):
+    value = response.getheader('Content-Encoding')
+    if value and value.strip().lower() != 'identity':
+        raise SafeError('Compressed HTTP responses are not accepted.')
+
+
+def api_json(client, path):
+    response = client.open_metadata(API_BASE + path)
+    try:
+        if response.status != 200:
+            raise SafeError('The API request failed (HTTP status %d).' % response.status)
+        check_encoding(response)
+        length = content_length(response)
+        if length is not None and length > MAX_METADATA:
+            raise SafeError('API metadata is too large.')
+        data = bytearray()
+        while True:
+            chunk = response.read(min(65536, MAX_METADATA + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > MAX_METADATA:
+                raise SafeError('API metadata is too large.')
+        if length is not None and len(data) != length:
+            raise SafeError('API metadata was truncated.')
+        try:
+            result = json.loads(data.decode('utf-8'))
+        except (ValueError, UnicodeError, RecursionError):
+            raise SafeError('API returned invalid metadata.') from None
+        if not isinstance(result, dict):
+            raise SafeError('API returned invalid metadata.')
+        return result
+    finally:
+        response.close()
+
+
+def positive_id(value):
+    text = str(value)
+    if not re.fullmatch(r'[1-9][0-9]{0,18}', text):
+        raise SafeError('A valid positive numeric ID is required.')
+    return int(text)
+
+
+def parse_model_input(text):
+    text = text.strip()
+    if re.fullmatch(r'[0-9]+', text):
+        return None, positive_id(text)
+    valid_url(text, initial=True)
+    p = urlsplit(text)
+    match = re.fullmatch(r'/models/([1-9][0-9]*)(?:/[^/]*)?/?', p.path)
+    if not match:
+        raise SafeError('Enter a Civitai model page or a numeric version ID.')
+    query = parse_qs(p.query, keep_blank_values=True)
+    versions = query.get('modelVersionId', []) + query.get('versionId', [])
+    if len(versions) > 1:
+        raise SafeError('Model page contains ambiguous version IDs.')
+    return positive_id(match.group(1)), positive_id(versions[0]) if versions else None
+
+
+def clean_text(value, token='', limit=160):
+    value = str(value if value is not None else 'unknown')
+    value = ''.join(c if not unicodedata.category(c).startswith('C') else '?' for c in value)
+    value = re.sub(r'(?i)https?://[^\s]+', '[address redacted]', value)
+    if token:
+        value = value.replace(token, '[redacted]')
+    return value[:limit]
+
+
+def filename_ok(name, token=''):
+    if not isinstance(name, str) or not name or name in ('.', '..') or name.startswith('.'):
+        raise SafeError('The selected filename is unsafe.')
+    if (name != name.strip() or name.endswith('.') or len(name.encode('utf-8')) > 220 or
+            any(c in '/\\<>:"|?*' or unicodedata.category(c).startswith('C') for c in name) or
+            contains_token_or_unbounded_encoding(name, token)):
+        raise SafeError('The selected filename is unsafe.')
+    if name.lower().endswith(('.zip', '.tar', '.tgz', '.gz', '.gzip', '.bz2', '.xz', '.7z', '.rar', '.zst', '.lz', '.lzma', '.cab', '.iso', '.deb', '.rpm')):
+        raise SafeError('Archive downloads are not supported.')
+    return name
+
+
+def reject_archive(file):
+    metadata = file.get('metadata') if isinstance(file.get('metadata'), dict) else {}
+    fmt = metadata.get('format')
+    if isinstance(fmt, str) and fmt.strip().lower() in ('archive', 'zip', 'tar', 'gzip', '7z', 'rar', 'xz', 'bzip2', 'zstd'):
+        raise SafeError('Archive downloads are not supported.')
+
+
+def archive_magic(data):
+    return (data.startswith((b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08',
+                             b'\x1f\x8b', b'BZh', b'\xfd7zXZ\x00', b'7z\xbc\xaf\x27\x1c',
+                             b'Rar!\x1a\x07', b'\x28\xb5\x2f\xfd', b'!<arch>\n', b'MSCF'))
+            or len(data) >= 262 and data[257:262] == b'ustar')
+
+
+def choose(items, title, render):
+    if not isinstance(items, list) or not items or len(items) > 10000:
+        raise SafeError('No usable choices were returned.')
+    print(title)
+    for i, item in enumerate(items, 1):
+        print('  %d. %s' % (i, render(item)))
+    value = input('Select number: ').strip()
+    if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= len(items):
+        raise SafeError('Invalid selection.')
+    return items[int(value) - 1]
+
+
+def resolve_selection(client, model_id, version_id, token):
+    model = None
+    if model_id and not version_id:
+        model = api_json(client, 'models/%d' % model_id)
+        if positive_id(model.get('id')) != model_id:
+            raise SafeError('Model identity mismatch.')
+        versions = model.get('modelVersions')
+        choice = choose(versions, 'Available versions:', lambda x: '%s (ID %s; base %s)' % (
+            clean_text(x.get('name'), token), clean_text(x.get('id'), token), clean_text(x.get('baseModel'), token)) if isinstance(x, dict) else 'invalid')
+        if not isinstance(choice, dict):
+            raise SafeError('Invalid version metadata.')
+        version_id = positive_id(choice.get('id'))
+    version = api_json(client, 'model-versions/%d' % version_id)
+    if positive_id(version.get('id')) != version_id:
+        raise SafeError('Version identity mismatch.')
+    actual_model_id = positive_id(version.get('modelId'))
+    if model_id and actual_model_id != model_id:
+        raise SafeError('The selected version does not belong to this model.')
+    if model is None:
+        model = api_json(client, 'models/%d' % actual_model_id)
+    if positive_id(model.get('id')) != actual_model_id:
+        raise SafeError('Model identity mismatch.')
+    print('Model: %s | Type: %s | Version: %s | Base: %s' % (
+        clean_text(model.get('name'), token), clean_text(model.get('type'), token),
+        clean_text(version.get('name'), token), clean_text(version.get('baseModel'), token)))
+    def describe(f):
+        if not isinstance(f, dict):
+            return 'invalid file'
+        md = f.get('metadata') if isinstance(f.get('metadata'), dict) else {}
+        return 'ID %s | %s | type %s | format %s | precision %s | size %s KB (estimate)' % (
+            clean_text(f.get('id'), token), clean_text(f.get('name'), token),
+            clean_text(f.get('type'), token), clean_text(md.get('format'), token),
+            clean_text(md.get('fp'), token), clean_text(f.get('sizeKB'), token))
+    file = choose(version.get('files'), 'Available files:', describe)
+    if not isinstance(file, dict):
+        raise SafeError('Invalid file metadata.')
+    positive_id(file.get('id'))
+    filename_ok(file.get('name'), token)
+    reject_archive(file)
+    valid_url(file.get('downloadUrl'), initial=True, token=token)
+    expected_hash(file)
+    return model, version, file
+
+
+def expected_hash(file):
+    hashes = file.get('hashes')
+    if hashes is None:
+        return None
+    if not isinstance(hashes, dict):
+        raise SafeError('Invalid published hash metadata.')
+    matches = [v for k, v in hashes.items() if isinstance(k, str) and k.lower() == 'sha256']
+    if not matches:
+        return None
+    if len(matches) != 1 or not isinstance(matches[0], str) or not re.fullmatch(r'[a-fA-F0-9]{64}', matches[0]):
+        raise SafeError('Invalid published SHA256.')
+    return matches[0].lower()
+
+
+def safe_dir(path, create_last=False):
+    # Walk component by component with O_NOFOLLOW; no path-component symlinks.
+    path = os.path.abspath(os.path.expanduser(str(path)))
+    parts = [p for p in path.split('/') if p]
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for index, part in enumerate(parts):
+            if create_last and index == len(parts) - 1:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            newfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = newfd
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+            raise SafeError('Directory must be owned by you and not writable by others.')
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def open_regular(dirfd, name, flags, mode=0o600):
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, mode, dir_fd=dirfd)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+        os.close(fd)
+        raise SafeError('A local state file has unsafe ownership, links, or permissions.')
+    return fd
+
+
+def token_dir(create=False):
+    home = Path.home()
+    homefd = safe_dir(home)
+    os.close(homefd)
+    config = home / '.config'
+    try:
+        configfd = safe_dir(config, create_last=create)
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+    os.close(configfd)
+    try:
+        fd = safe_dir(config / 'civitai-safe', create_last=create)
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+    st = os.fstat(fd)
+    if st.st_mode & 0o077:
+        os.close(fd)
+        raise SafeError('Token directory must have private permissions (0700).')
+    return fd
+
+
+def read_saved_token():
+    dfd = token_dir(False)
+    if dfd is None:
+        return None
+    try:
+        try:
+            fd = open_regular(dfd, 'token', os.O_RDONLY)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, 'rb') as f:
+            value = f.read(4097)
+        if len(value) > 4096:
+            raise SafeError('Saved token is invalid.')
+        try:
+            return validate_token(value.decode('utf-8').strip())
+        except UnicodeError:
+            raise SafeError('Saved token is invalid.') from None
+    finally:
+        os.close(dfd)
+
+
+def validate_token(token):
+    if not isinstance(token, str) or not 8 <= len(token) <= 4096 or not token.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in token):
+        raise SafeError('Token is invalid or empty.')
+    return token
+
+
+def save_token(token):
+    validate_token(token)
+    dfd = token_dir(True)
+    try:
+        # Never overwrite an existing token, including a symlink.
+        fd = open_regular(dfd, 'token', os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        with os.fdopen(fd, 'wb') as f:
+            f.write((token + '\n').encode())
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        os.close(dfd)
+
+
+def ask_yes_no(question, default=False):
+    """Ask until yes or no; Enter selects the displayed default."""
+    prompt = '%s [%s]: ' % (question, 'Y/n' if default else 'y/N')
+    while True:
+        try:
+            answer = input(prompt).strip().lower()
+        except EOFError:
+            raise SafeError('Input ended; cancelled.') from None
+        if not answer:
+            return default
+        if answer in ('y', 'yes'):
+            return True
+        if answer in ('n', 'no'):
+            return False
+        print('Please enter yes or no.')
+
+
+def obtain_token():
+    saved = read_saved_token()
+    if saved and ask_yes_no('Use the existing locally stored plaintext token?', default=False):
+        return saved
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', getpass.GetPassWarning)
+        try:
+            token = validate_token(getpass.getpass('Civitai API token (hidden, memory only by default): ').strip())
+        except getpass.GetPassWarning:
+            raise SafeError('A hidden terminal token prompt is unavailable.') from None
+    if saved:
+        print('The existing token file is unchanged; this token is memory only.')
+    elif ask_yes_no('Store this token as user-only plaintext for later use?', default=False):
+        print('Warning: the token is stored as plaintext on this computer.')
+        save_token(token)
+    return token
+
+
+def exists_at(dirfd, name):
+    try:
+        os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def same_inode(fd, dirfd, name):
+    try:
+        actual = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    opened = os.fstat(fd)
+    return (stat.S_ISREG(actual.st_mode) and
+            (actual.st_dev, actual.st_ino) == (opened.st_dev, opened.st_ino))
+
+
+def write_state(dirfd, name, oldfd, state, token):
+    """Atomically replace our sidecar; leave the old checkpoint on write failure."""
+    payload = json.dumps(state, sort_keys=True, separators=(',', ':')).encode('ascii')
+    if len(payload) > 16384:
+        raise SafeError('Partial metadata is too large.')
+    if contains_token_or_unbounded_encoding(payload.decode('ascii'), token):
+        raise SafeError('Partial metadata contains a token or excessive nested encoding.')
+    temp = '.civitai-meta-' + secrets.token_hex(16) + '.tmp'
+    fd = open_regular(dirfd, temp, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+    try:
+        view = memoryview(payload)
+        while view:
+            n = os.write(fd, view)
+            if not n:
+                raise OSError('Short state write')
+            view = view[n:]
+        os.fsync(fd)
+        if not same_inode(oldfd, dirfd, name) or os.fstat(oldfd).st_nlink != 1:
+            raise SafeError('Partial metadata changed during download.')
+        if not same_inode(fd, dirfd, temp) or os.fstat(fd).st_nlink != 1:
+            raise SafeError('Temporary metadata changed during download.')
+        os.replace(temp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        if not same_inode(fd, dirfd, name) or os.fstat(fd).st_nlink != 1:
+            raise SafeError('Partial metadata changed during download.')
+        os.fsync(dirfd)
+    except BaseException:
+        if same_inode(fd, dirfd, temp):
+            os.unlink(temp, dir_fd=dirfd)
+        os.close(fd)
+        raise
+    os.close(oldfd)
+    return fd
+
+
+def read_state(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    data = os.read(fd, 16385)
+    if len(data) > 16384:
+        raise SafeError('Partial metadata is invalid.')
+    try:
+        state = json.loads(data)
+    except (ValueError, UnicodeError, RecursionError):
+        raise SafeError('Partial metadata is invalid.') from None
+    if not isinstance(state, dict):
+        raise SafeError('Partial metadata is invalid.')
+    return state
+
+
+def hash_fd(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    digest = hashlib.sha256()
+    count = 0
+    while True:
+        chunk = os.read(fd, CHUNK)
+        if not chunk:
+            break
+        digest.update(chunk)
+        count += len(chunk)
+    return digest, count
+
+
+def check_archive_fd(fd):
+    if archive_magic(os.pread(fd, 512, 0)):
+        raise SafeError('Archive content is not supported; partial retained.')
+
+
+def strong_etag(value):
+    # RFC 9110 strong entity-tag; reject weak and unquoted validators.
+    return isinstance(value, str) and bool(re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', value))
+
+
+def safe_etag(value, token):
+    if not strong_etag(value):
+        return False
+    return not contains_token_or_unbounded_encoding(value, token)
+
+
+def available_bytes(fd):
+    v = os.fstatvfs(fd)
+    return v.f_bavail * v.f_frsize
+
+
+def room_check(dirfd, additional):
+    if available_bytes(dirfd) < additional + HEADROOM:
+        raise SafeError('Insufficient disk space with the required 256 MiB reserve.')
+
+
+def download(client, dirfd, version_id, file):
+    name = filename_ok(file.get('name'), client.token)
+    reject_archive(file)
+    file_id = positive_id(file.get('id'))
+    version_id = positive_id(version_id)
+    url = file.get('downloadUrl')
+    valid_url(url, initial=True, token=client.token)
+    expected = expected_hash(file)
+    part, meta, lockname = name + '.part', name + '.part.meta', name + '.part.lock'
+    identity = {'version_id': version_id, 'file_id': file_id, 'filename': name,
+                'expected_sha256': expected, 'url_sha256': hashlib.sha256(url.encode('utf-8')).hexdigest()}
+    lock = pfd = mfd = None
+    response = None
+    try:
+        lock = open_regular(dirfd, lockname, os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SafeError('Another download owns the lock for this file.') from None
+        if exists_at(dirfd, name):
+            raise SafeError('Destination already exists; refusing to overwrite.')
+        has_part, has_meta = exists_at(dirfd, part), exists_at(dirfd, meta)
+        if has_part != has_meta:
+            raise SafeError('Partial and sidecar do not match; manual inspection is required.')
+        if not has_part:
+            pfd = open_regular(dirfd, part, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+            mfd = open_regular(dirfd, meta, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+            digest = hashlib.sha256()
+            offset = 0
+            state = {'identity': identity, 'offset': 0, 'prefix_sha256': digest.hexdigest(),
+                     'etag': None, 'total': None, 'final_url_sha256': None}
+            mfd = write_state(dirfd, meta, mfd, state, client.token)
+        else:
+            pfd = open_regular(dirfd, part, os.O_RDWR)
+            mfd = open_regular(dirfd, meta, os.O_RDWR)
+            state = read_state(mfd)
+            if state.get('identity') != identity:
+                raise SafeError('Partial file identity differs; resume refused.')
+            digest, offset = hash_fd(pfd)
+            if type(state.get('offset')) is not int or state['offset'] != offset or state.get('prefix_sha256') != digest.hexdigest():
+                raise SafeError('Partial data or metadata changed; resume refused.')
+        check_archive_fd(pfd)
+        total = state.get('total')
+        if total is not None and (type(total) is not int or total < 0 or offset > total):
+            raise SafeError('Partial total is invalid; resume refused.')
+
+        # A complete checkpoint requires an independent published digest. Never
+        # request bytes=total- or trust length alone after an interruption.
+        complete = has_part and total is not None and offset == total
+        if complete:
+            if not expected:
+                raise SafeError('Partial is already complete but has no published SHA256; manual inspection is required.')
+            if digest.hexdigest() != expected:
+                raise SafeError('SHA256 mismatch; partial retained and not promoted.')
+        else:
+            if offset:
+                if not safe_etag(state.get('etag'), client.token):
+                    raise SafeError('Partial has no strong ETag; safe resume is unavailable.')
+                if not isinstance(state.get('final_url_sha256'), str) or not re.fullmatch(r'[0-9a-f]{64}', state['final_url_sha256']):
+                    raise SafeError('Partial has no final resource fingerprint; resume refused.')
+                headers = {'Range': 'bytes=%d-' % offset, 'If-Range': state['etag']}
+            else:
+                headers = {}
+            response = client.open(url, headers)
+            # Test transports must explicitly expose this fingerprint too; never
+            # infer it from the initial URL, since redirects may have occurred.
+            final_hash = getattr(response, 'final_url_sha256', None)
+            if not isinstance(final_hash, str) or not re.fullmatch(r'[0-9a-f]{64}', final_hash):
+                raise SafeError('Final resource fingerprint is unavailable; transfer refused.')
+            check_encoding(response)
+            length = content_length(response)
+            etag = response.getheader('ETag')
+            if offset:
+                if response.status != 206:
+                    raise SafeError('Server did not honor the validated resume request.')
+                if not safe_etag(etag, client.token) or etag != state['etag']:
+                    raise SafeError('Server validator changed; resume refused.')
+                match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+)', response.getheader('Content-Range') or '')
+                if not match:
+                    raise SafeError('Invalid resume Content-Range.')
+                start, end, total = map(int, match.groups())
+                if start != offset or end != total - 1 or total <= offset or (state.get('total') is not None and state['total'] != total):
+                    raise SafeError('Resume range or total does not match the partial.')
+                if length is not None and length != end - start + 1:
+                    raise SafeError('Resume response length disagrees with its range.')
+                expected_transfer = end - start + 1
+                changed_state = state.get('total') is None
+                state['total'] = total
+                if final_hash != state['final_url_sha256']:
+                    if not expected:
+                        raise SafeError('Final resource changed and no published SHA256 is available; resume refused.')
+                    # Signed URLs may rotate. The full published digest remains
+                    # mandatory before promotion when a fingerprint changes.
+                    print('Resource fingerprint changed; the complete published SHA256 must match before saving.')
+                    state['final_url_sha256'] = final_hash
+                    changed_state = True
+                if changed_state:
+                    mfd = write_state(dirfd, meta, mfd, state, client.token)
+            else:
+                if response.status != 200:
+                    raise SafeError('Download request failed (HTTP status %d).' % response.status)
+                if response.getheader('Content-Range') is not None:
+                    raise SafeError('Unexpected partial response.')
+                total, expected_transfer = length, length
+                state['etag'] = etag if safe_etag(etag, client.token) else None
+                state['total'] = total
+                state['final_url_sha256'] = final_hash
+                mfd = write_state(dirfd, meta, mfd, state, client.token)
+                if length is None and expected is None:
+                    raise SafeError('No response length or published SHA256; completion cannot be verified.')
+            if expected_transfer is not None:
+                room_check(dirfd, expected_transfer)
+            else:
+                room_check(dirfd, 0)
+            os.lseek(pfd, offset, os.SEEK_SET)
+            received = 0
+            print('Downloading%s...' % (' (resuming)' if offset else ''))
+            last_progress = time.monotonic()
+            while True:
+                block = response.read(CHUNK)
+                if not block:
+                    break
+                if expected_transfer is not None and received + len(block) > expected_transfer:
+                    raise SafeError('Download response exceeded the declared length.')
+                room_check(dirfd, len(block))
+                view = memoryview(block)
+                while view:
+                    n = os.write(pfd, view)
+                    if not n:
+                        raise OSError('Short write')
+                    view = view[n:]
+                received += len(block)
+                digest.update(block)
+                # A crash before the atomic checkpoint results in a safe refusal.
+                os.fsync(pfd)
+                state.update(offset=offset + received, prefix_sha256=digest.hexdigest())
+                mfd = write_state(dirfd, meta, mfd, state, client.token)
+                check_archive_fd(pfd)
+                now = time.monotonic()
+                if now - last_progress >= 5:
+                    done_mib = (offset + received) / (1024 ** 2)
+                    if total is None:
+                        print('Downloaded %.1f MiB...' % done_mib, flush=True)
+                    else:
+                        print('Downloaded %.1f / %.1f MiB...' % (done_mib, total / (1024 ** 2)), flush=True)
+                    last_progress = now
+            if expected_transfer is not None and received != expected_transfer:
+                raise SafeError('Download was shorter than the declared response length.')
+            if total is not None and offset + received != total:
+                raise SafeError('Download length does not match the total.')
+
+        # Re-read the open file, rather than relying solely on the rolling hash.
+        check_archive_fd(pfd)
+        verified, size = hash_fd(pfd)
+        if size == 0:
+            raise SafeError('The downloaded file is empty; it will not be saved as a model.')
+        if size != state['offset'] or verified.hexdigest() != state['prefix_sha256']:
+            raise SafeError('Partial data or metadata changed; promotion refused.')
+        if total is not None and size != total:
+            raise SafeError('Download length does not match the total.')
+        if expected and verified.hexdigest() != expected:
+            raise SafeError('SHA256 mismatch; partial retained and not promoted.')
+        if not expected:
+            print('Warning: no published SHA256; this file is not hash-verified.')
+        if not same_inode(pfd, dirfd, part) or os.fstat(pfd).st_nlink != 1:
+            raise SafeError('Partial file changed during download.')
+        try:
+            # Linux procfs resolves directly to the already-open inode. Never
+            # fall back to linking the mutable partial pathname.
+            os.link('/proc/self/fd/%d' % pfd, name, dst_dir_fd=dirfd, follow_symlinks=True)
+        except FileExistsError:
+            raise SafeError('Destination appeared during download; refusing to overwrite.') from None
+        except OSError:
+            raise SafeError('Secure descriptor-based promotion is unavailable; partial retained.') from None
+        if not same_inode(pfd, dirfd, name):
+            raise SafeError('Final file identity could not be verified; manual inspection is required.')
+        os.fsync(dirfd)
+        # Avoid unlinking a replacement when a local actor has changed a name.
+        if not same_inode(pfd, dirfd, part) or not same_inode(mfd, dirfd, meta):
+            raise SafeError('Local state changed during promotion; manual inspection is required.')
+        os.unlink(part, dir_fd=dirfd)
+        os.unlink(meta, dir_fd=dirfd)
+        os.fsync(dirfd)
+        if not same_inode(pfd, dirfd, name):
+            raise SafeError('Final file identity could not be verified; manual inspection is required.')
+        print('Saved: %s%s' % (name, ' (SHA256 verified)' if expected else ' (no SHA256 verification)'))
+    finally:
+        if response is not None:
+            response.close()
+        for fd in (pfd, mfd, lock):
+            if fd is not None:
+                os.close(fd)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Download one selected Civitai model file safely.')
+    parser.add_argument('--models-dir', required=True, help='Existing model root containing checkpoints, loras and vae')
+    args = parser.parse_args(argv)
+    try:
+        token = obtain_token()
+        model_id, version_id = parse_model_input(input('Model page URL or numeric MODEL VERSION ID: '))
+        client = SecureClient(token)
+        _model, version, file = resolve_selection(client, model_id, version_id, token)
+        metadata = file.get('metadata') if isinstance(file.get('metadata'), dict) else {}
+        file_format = metadata.get('format')
+        if (not file['name'].lower().endswith('.safetensors') or
+                (isinstance(file_format, str) and file_format.lower() not in ('safetensor', 'safetensors'))):
+            print('Warning: filename or metadata indicates a non-safetensors format; it may be unsafe.')
+        dest = choose(['checkpoints', 'loras', 'vae'], 'Destination:', lambda x: x)
+        models_dir = os.path.abspath(os.path.expanduser(args.models_dir))
+        try:
+            basefd = safe_dir(models_dir)
+        except FileNotFoundError:
+            raise SafeError('Model root does not exist: %s' % clean_text(models_dir, token, 4096)) from None
+        try:
+            try:
+                os.mkdir(dest, 0o700, dir_fd=basefd)
+            except FileExistsError:
+                pass
+            destfd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=basefd)
+        finally:
+            os.close(basefd)
+        try:
+            st = os.fstat(destfd)
+            if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+                raise SafeError('Destination directory must be owned by you and not writable by others.')
+            print('Destination: %s / %s / %s' % (clean_text(models_dir, token, 4096), dest, file['name']))
+            print('Free space: %.2f GiB; 0.25 GiB is reserved.' % (available_bytes(destfd) / (1024 ** 3)))
+            if not ask_yes_no('Download this file now?', default=False):
+                print('Cancelled; no model file downloaded.')
+                return 1
+            download(client, destfd, version['id'], file)
+        finally:
+            os.close(destfd)
+        return 0
+    except KeyboardInterrupt:
+        print('\nInterrupted. Safe partial files, if any, were retained.', file=sys.stderr)
+        return 130
+    except SafeError as exc:
+        print('Error: %s' % exc, file=sys.stderr)
+        return 1
+    except Exception:
+        print('Error: operation failed; check access, network, disk space, and local state. Partial files were retained if created.', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
