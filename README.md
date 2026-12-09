@@ -42,6 +42,17 @@ destination directory. Enter accepts a displayed suggestion; an unknown type
 requires an explicit choice. For a model link without a version, the first
 listed version is suggested and can be changed.
 
+The review shows trigger words for the selected version and the model's
+Civitai-reported usage settings when provided. Commercial-use values are shown
+using the API's labels, with explanations for recognized array entries. Older
+string values are shown without guessing their meaning. These settings are not
+the complete license: check the model page, the creator's terms and the
+underlying model's license before use. See
+[Civitai's licensing guide](https://education.civitai.com/guide-to-licensing-options-on-civitai/).
+Long values or lists are marked when truncated; URL-like strings and the active
+token are redacted from these fields, including percent-encoded forms.
+No trigger-word or license metadata files are created.
+
 When the chosen root is the standard `models` folder of a detected ComfyUI
 installation, the script also reads its `extra_model_paths.yaml` if present.
 To identify an installation in another location, or supply another config:
@@ -127,6 +138,6 @@ the file is checked before it is saved. Non-terminal output uses plain updates.
 
 ## Planned, not yet implemented
 
-Remembering other preferences, multiple-link queues, trigger words and license
-display, and keeping completed-download state outside model folders are not
-implemented yet. Use the existing working installation if you depend on it.
+Remembering other preferences, multiple-link queues, and keeping completed-
+download state outside model folders are not implemented yet. Use the existing
+working installation if you depend on it.

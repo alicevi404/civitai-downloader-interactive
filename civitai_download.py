@@ -45,6 +45,15 @@ TIMEOUT = 30
 MAX_REDIRECTS = 5
 MAX_METADATA = 4 * 1024 * 1024
 MAX_DECODE_ROUNDS = 16
+MAX_REVIEW_ENTRIES = 30
+MAX_REVIEW_TEXT = 160
+COMMERCIAL_LABELS = {
+    'Image': 'sell generated images',
+    'RentCivit': 'use on Civitai generation service',
+    'Rent': 'use on other generation services',
+    'Sell': 'sell this model',
+    'SellMerge': 'sell merges using this model',
+}
 CHUNK = 1024 * 1024
 HEADROOM = 256 * 1024 * 1024
 USER_AGENT = 'civitai-downloader-interactive-dev/0.1'
@@ -365,6 +374,77 @@ def nsfw_marker():
     return label
 
 
+def review_string(value, token):
+    """Quote bounded, untrusted metadata without exposing tokens or controls."""
+    candidate = value
+    for _ in range(MAX_DECODE_ROUNDS + 1):
+        if ((token and token in candidate) or
+                re.search(r'(?i)[a-z][a-z0-9+.-]{0,31}://', candidate)):
+            return json.dumps('[redacted]')
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            break
+        candidate = decoded
+    else:
+        return json.dumps('[redacted]')
+    cleaned = clean_text(value, token, limit=MAX_REVIEW_TEXT + 1)
+    if len(cleaned) > MAX_REVIEW_TEXT:
+        cleaned = cleaned[:MAX_REVIEW_TEXT] + '... [truncated; see model page]'
+    return json.dumps(cleaned, ensure_ascii=False)
+
+
+def review_list(value, token, *, empty):
+    if value is None:
+        return 'not provided'
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        return 'unavailable (unexpected format)'
+    if not value:
+        return empty
+    shown = ', '.join(review_string(item, token) for item in value[:MAX_REVIEW_ENTRIES])
+    if len(value) > MAX_REVIEW_ENTRIES:
+        shown += ', [... %d more; see model page]' % (len(value) - MAX_REVIEW_ENTRIES)
+    return shown
+
+
+def review_permission(value):
+    if value is None:
+        return 'not provided'
+    if type(value) is not bool:
+        return 'unavailable (unexpected format)'
+    return 'yes' if value else 'no'
+
+
+def print_review_information(model, version, token):
+    words = review_list(version.get('trainedWords'), token, empty='none listed')
+    commercial = model.get('allowCommercialUse')
+    if isinstance(commercial, str):
+        commercial_text = review_string(commercial, token)
+    elif isinstance(commercial, list):
+        commercial_text = review_list(commercial, token, empty='')
+        if commercial_text != 'unavailable (unexpected format)':
+            commercial_text = '[' + commercial_text + ']'
+    else:
+        commercial_text = 'not provided' if commercial is None else 'unavailable (unexpected format)'
+    print('Trigger words (selected version): ' + words)
+    print('Usage permissions (Civitai API; check model page and base-model terms):')
+    print('  Use without credit: ' + review_permission(model.get('allowNoCredit')))
+    print('  Commercial use (API values): ' + commercial_text)
+    # A scalar may be a historical cumulative value, not a modern set of grants.
+    # Explain known labels only when the API returned an array of strings.
+    if isinstance(commercial, list) and all(isinstance(item, str) for item in commercial):
+        known = []
+        for item in commercial[:MAX_REVIEW_ENTRIES]:
+            if (item in COMMERCIAL_LABELS and item not in known and
+                    review_string(item, token) != '"[redacted]"'):
+                known.append(item)
+        if known:
+            print('  Listed commercial labels: ' + '; '.join(
+                '%s = %s' % (item, COMMERCIAL_LABELS[item]) for item in known))
+    print('  Share merges (API setting): ' + review_permission(model.get('allowDerivatives')))
+    print('  Different merge permissions (raw API setting; only if merges can be shared): ' +
+          review_permission(model.get('allowDifferentLicense')))
+
+
 def resolve_selection(client, model_id, version_id, token):
     model = None
     if model_id and not version_id:
@@ -393,6 +473,7 @@ def resolve_selection(client, model_id, version_id, token):
     if getattr(client, 'nsfw', False):
         review += ' | ' + nsfw_marker()
     print(review)
+    print_review_information(model, version, token)
     def describe(f):
         if not isinstance(f, dict):
             return 'invalid file'
