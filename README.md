@@ -27,6 +27,33 @@ To experiment, start the script and choose a model folder:
 .venv/bin/python civitai_download.py
 ```
 
+Enter one model page URL or numeric model-version ID, or a comma-separated list
+of up to 32 entries. For example: `12345, 67890`. Select a version, file and
+destination for each item, then review the whole queue and confirm once. The
+default confirmation is no. Downloads run sequentially; failures and existing
+files are reported per item, and other independent items can continue. If all
+items already exist, no download confirmation is needed. Existing files are
+skipped, not verified. Exit status is 0 for downloads and skips without errors,
+1 for failures or cancellation, and 130 for interruption. If a file appears
+during a transfer, it is not overwritten; that item fails and its partial is
+retained for inspection.
+
+URLs can themselves contain commas. Put such URLs in double quotes. Also quote
+any URL followed by another entry if they could be interpreted as a single
+URL: `"https://civitai.com/models/1/example", 12345`. Empty queue entries and
+ambiguous unquoted input are rejected. The queue is not saved.
+
+Metadata lookups and destination selection happen before confirmation. The
+script may create a selected category directory during preparation, and your
+token or mode preference may be saved earlier if requested. No model file bytes
+are downloaded before the final confirmation. Cancellation leaves any created
+directories or preferences in place.
+
+The review notes existing partial state. Confirming the queue permits a matching
+partial to resume if its safety checks pass; otherwise that item fails without
+resetting or deleting its partial. An unexpected error or interruption stops the
+queue. Check the reported final and partial files before retrying a failed item.
+
 The script checks a small set of common ComfyUI locations and suggests model
 roots that have the expected installation files. It does not scan the whole
 computer. Select a suggested root or enter an existing root manually. You can
@@ -82,7 +109,9 @@ a suggestion, not proof of the running setup.
 
 Before saving to a chosen category, the script skips an exact filename already
 present in another accessible known directory for that category. It cannot
-check paths it cannot read, paths it was not told about, or later changes.
+check paths it cannot read or paths it was not told about. It rechecks known
+paths and the selected directory before each queued transfer, but changes after
+the checks can still race with the transfer.
 An exact manually entered directory without a category is not compared with
 other ComfyUI paths. Check the running ComfyUI configuration when in doubt.
 
@@ -138,6 +167,6 @@ the file is checked before it is saved. Non-terminal output uses plain updates.
 
 ## Planned, not yet implemented
 
-Remembering other preferences, multiple-link queues, and keeping completed-
-download state outside model folders are not implemented yet. Use the existing
-working installation if you depend on it.
+Remembering other preferences and keeping completed-download state outside model
+folders are not implemented yet. Use the existing working installation if you
+depend on it.

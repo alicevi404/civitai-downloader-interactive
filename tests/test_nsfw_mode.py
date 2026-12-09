@@ -436,7 +436,7 @@ class PreferenceAndFlagTests(OfflineTest):
                 def client_factory(token_value, *, nsfw):
                     events.append(('client', token_value, nsfw))
                     return mock.Mock(nsfw=nsfw)
-                def stop(*_args):
+                def stop(*_args, **_kwargs):
                     events.append('resolve')
                     raise cli.SafeError('Stopped for test.')
                 output = io.StringIO()

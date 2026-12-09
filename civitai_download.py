@@ -47,6 +47,8 @@ MAX_METADATA = 4 * 1024 * 1024
 MAX_DECODE_ROUNDS = 16
 MAX_REVIEW_ENTRIES = 30
 MAX_REVIEW_TEXT = 160
+MAX_QUEUE_ITEMS = 32
+MAX_QUEUE_TEXT = 131072
 COMMERCIAL_LABELS = {
     'Image': 'sell generated images',
     'RentCivit': 'use on Civitai generation service',
@@ -69,6 +71,18 @@ DENY_IP_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
 
 class SafeError(Exception):
     """Messages must be non-sensitive; interpolate only sanitized values."""
+
+
+class InputCancelled(SafeError):
+    """Input ended or the user explicitly cancelled."""
+
+
+class AlreadyExists(SafeError):
+    """A file already occupies the destination or another known location."""
+
+
+class CleanupError(SafeError):
+    """A resource could not be closed; stop the queue rather than continue."""
 
 
 def contains_token_or_unbounded_encoding(value, token):
@@ -216,8 +230,19 @@ class ConnectionResponse:
     def read(self, size=-1):
         return self.response.read(size)
     def close(self):
-        self.response.close()
-        self.connection.close()
+        cleanup_failed = False
+        try:
+            try:
+                self.response.close()
+            except Exception:
+                cleanup_failed = True
+        finally:
+            try:
+                self.connection.close()
+            except Exception:
+                cleanup_failed = True
+            if cleanup_failed:
+                raise CleanupError('Could not close a network resource; queue stopped.') from None
 
 
 def content_length(response):
@@ -293,8 +318,18 @@ def parse_model_input(text):
 
 def clean_text(value, token='', limit=160):
     value = str(value if value is not None else 'unknown')
+    if contains_token_or_unbounded_encoding(value, token):
+        return '[redacted]'
+    candidate = value
+    for _ in range(MAX_DECODE_ROUNDS + 1):
+        if candidate != value and re.search(r'(?i)[a-z][a-z0-9+.-]{0,31}://', candidate):
+            return '[address redacted]'
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            break
+        candidate = decoded
     value = ''.join(c if not unicodedata.category(c).startswith('C') else '?' for c in value)
-    value = re.sub(r'(?i)https?://[^\s]+', '[address redacted]', value)
+    value = re.sub(r'(?i)[a-z][a-z0-9+.-]{0,31}://[^\s]+', '[address redacted]', value)
     if token:
         value = value.replace(token, '[redacted]')
     return value[:limit]
@@ -337,7 +372,7 @@ def choose(items, title, render, default=None):
     try:
         value = input('Select number%s: ' % (' [%d]' % default if default is not None else '')).strip()
     except EOFError:
-        raise SafeError('Input ended; cancelled.') from None
+        raise InputCancelled('Input ended; cancelled.') from None
     if not value and default is not None:
         return items[default - 1]
     if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= len(items):
@@ -445,7 +480,17 @@ def print_review_information(model, version, token):
           review_permission(model.get('allowDifferentLicense')))
 
 
-def resolve_selection(client, model_id, version_id, token):
+def print_model_review(client, model, version, token):
+    review = 'Model: %s | Type: %s | Version: %s | Base: %s' % (
+        clean_text(model.get('name'), token), clean_text(model.get('type'), token),
+        clean_text(version.get('name'), token), clean_text(version.get('baseModel'), token))
+    if getattr(client, 'nsfw', False):
+        review += ' | ' + nsfw_marker()
+    print(review)
+    print_review_information(model, version, token)
+
+
+def resolve_selection(client, model_id, version_id, token, *, display_review=True):
     model = None
     if model_id and not version_id:
         model = api_json(client, 'models/%d' % model_id)
@@ -467,13 +512,8 @@ def resolve_selection(client, model_id, version_id, token):
         model = api_json(client, 'models/%d' % actual_model_id)
     if positive_id(model.get('id')) != actual_model_id:
         raise SafeError('Model identity mismatch.')
-    review = 'Model: %s | Type: %s | Version: %s | Base: %s' % (
-        clean_text(model.get('name'), token), clean_text(model.get('type'), token),
-        clean_text(version.get('name'), token), clean_text(version.get('baseModel'), token))
-    if getattr(client, 'nsfw', False):
-        review += ' | ' + nsfw_marker()
-    print(review)
-    print_review_information(model, version, token)
+    if display_review:
+        print_model_review(client, model, version, token)
     def describe(f):
         if not isinstance(f, dict):
             return 'invalid file'
@@ -526,18 +566,21 @@ def safe_dir(path, create_last=False):
         if st.st_uid != os.geteuid() or st.st_mode & 0o022:
             raise SafeError('Directory must be owned by you and not writable by others.')
         return fd
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
 
 
 def open_regular(dirfd, name, flags, mode=0o600):
     fd = os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, mode, dir_fd=dirfd)
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+            raise SafeError('A local state file has unsafe ownership, links, or permissions.')
+        return fd
+    except BaseException:
         os.close(fd)
-        raise SafeError('A local state file has unsafe ownership, links, or permissions.')
-    return fd
+        raise
 
 
 def token_dir(create=False):
@@ -613,7 +656,7 @@ def ask_yes_no(question, default=False):
         try:
             answer = input(prompt).strip().lower()
         except EOFError:
-            raise SafeError('Input ended; cancelled.') from None
+            raise InputCancelled('Input ended; cancelled.') from None
         if not answer:
             return default
         if answer in ('y', 'yes'):
@@ -633,6 +676,8 @@ def obtain_token():
             token = validate_token(getpass.getpass('Civitai API token (hidden, memory only by default): ').strip())
         except getpass.GetPassWarning:
             raise SafeError('A hidden terminal token prompt is unavailable.') from None
+        except EOFError:
+            raise InputCancelled('Input ended; cancelled.') from None
     if saved:
         print('The existing token file is unchanged; this token is memory only.')
     elif ask_yes_no('Store this token as user-only plaintext for later use?', default=False):
@@ -787,7 +832,7 @@ def download(client, dirfd, version_id, file):
         except BlockingIOError:
             raise SafeError('Another download owns the lock for this file.') from None
         if exists_at(dirfd, name):
-            raise SafeError('Destination already exists; refusing to overwrite.')
+            raise AlreadyExists('Destination already exists; refusing to overwrite.')
         has_part, has_meta = exists_at(dirfd, part), exists_at(dirfd, meta)
         if has_part != has_meta:
             raise SafeError('Partial and sidecar do not match; manual inspection is required.')
@@ -948,7 +993,7 @@ def download(client, dirfd, version_id, file):
             # fall back to linking the mutable partial pathname.
             os.link('/proc/self/fd/%d' % pfd, name, dst_dir_fd=dirfd, follow_symlinks=True)
         except FileExistsError:
-            raise SafeError('Destination appeared during download; refusing to overwrite.') from None
+            raise SafeError('Destination appeared during download; refusing to overwrite; partial retained.') from None
         except OSError:
             raise SafeError('Secure descriptor-based promotion is unavailable; partial retained.') from None
         if not same_inode(pfd, dirfd, name):
@@ -962,13 +1007,25 @@ def download(client, dirfd, version_id, file):
         os.fsync(dirfd)
         if not same_inode(pfd, dirfd, name):
             raise SafeError('Final file identity could not be verified; manual inspection is required.')
-        print('Saved: %s%s' % (name, ' (SHA256 verified)' if expected else ' (no SHA256 verification)'))
+        print('Saved: %s%s' % (clean_text(name, client.token, 220),
+                              ' (SHA256 verified)' if expected else ' (no SHA256 verification)'))
     finally:
-        if response is not None:
-            response.close()
-        for fd in (pfd, mfd, lock):
-            if fd is not None:
-                os.close(fd)
+        cleanup_failed = False
+        try:
+            try:
+                if response is not None:
+                    response.close()
+            except Exception:
+                cleanup_failed = True
+        finally:
+            for fd in (pfd, mfd, lock):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        cleanup_failed = True
+            if cleanup_failed:
+                raise CleanupError('Could not close a transfer resource; queue stopped. Inspect local files.') from None
 
 
 def normalized_input_path(value):
@@ -984,9 +1041,9 @@ def ask_existing_directory(prompt):
     try:
         value = input(prompt).strip()
     except EOFError:
-        raise SafeError('Input ended; cancelled.') from None
+        raise InputCancelled('Input ended; cancelled.') from None
     if not value:
-        raise SafeError('No directory selected; cancelled.')
+        raise InputCancelled('No directory selected; cancelled.')
     return normalized_input_path(value)
 
 
@@ -1088,14 +1145,14 @@ def check_other_known_paths(root, category, configured, selected, filename, toke
             continue
         try:
             if exists_at(fd, filename):
-                raise SafeError('Filename already exists in another known model path; skipped: %s' %
-                                clean_text(path, token, 4096))
+                raise AlreadyExists('Filename already exists in another known model path; skipped: %s' %
+                                    clean_text(path, token, 4096))
         finally:
             os.close(fd)
 
 
-def open_configured_destination(models_dir, category, sources, token, filename=None):
-    """Offer configured paths, then reopen the chosen path with safety checks."""
+def load_configured_category_paths(category, sources, token):
+    """Load and validate paths again without prompting or creating directories."""
     canonical = comfy_extra_paths.ALIASES.get(category, category)
     configured = []
     for path, required in sources:
@@ -1110,13 +1167,19 @@ def open_configured_destination(models_dir, category, sources, token, filename=N
         except OSError:
             raise SafeError('Cannot safely read an extra model-path configuration.') from None
         configured.extend(data.get(canonical, []))
-    root = normalized_input_path(models_dir)
-    standard = os.path.join(root, category)
     unique = {}
     for path, preferred in configured:
         if contains_token_or_unbounded_encoding(path, token):
             raise SafeError('A configured path contains sensitive token content; refusing it.')
         unique[path] = unique.get(path, False) or preferred
+    return unique
+
+
+def open_configured_destination(models_dir, category, sources, token, filename=None):
+    """Offer configured paths, then reopen the chosen path with safety checks."""
+    unique = load_configured_category_paths(category, sources, token)
+    root = normalized_input_path(models_dir)
+    standard = os.path.join(root, category)
     valid, rejected = [], []
     for path, preferred in unique.items():
         if path == standard:
@@ -1154,8 +1217,244 @@ def open_configured_destination(models_dir, category, sources, token, filename=N
     return open_exact_destination(selected[1], token)
 
 
+def parse_queue_input(text):
+    """Split one CSV-style line; require quotes when commas make a URL ambiguous."""
+    if len(text) > MAX_QUEUE_TEXT:
+        raise SafeError('Queue input is too long.')
+    entries, quoted = [], []
+    pos = 0
+    while True:
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        is_quoted = pos < len(text) and text[pos] == '"'
+        if is_quoted:
+            pos += 1
+            start = pos
+            while pos < len(text) and text[pos] != '"':
+                pos += 1
+            if pos == len(text):
+                raise SafeError('Invalid queue input; close the quoted entry.')
+            entry = text[start:pos].strip()
+            pos += 1
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if pos < len(text) and text[pos] != ',':
+                raise SafeError('Invalid queue input after a quoted entry.')
+        else:
+            start = pos
+            while pos < len(text) and text[pos] != ',':
+                if text[pos] == '"':
+                    raise SafeError('Invalid queue input; quote the whole entry.')
+                pos += 1
+            entry = text[start:pos].strip()
+        if not entry:
+            raise SafeError('Enter one or more links or IDs without empty entries.')
+        entries.append(entry)
+        quoted.append(is_quoted)
+        if len(entries) > MAX_QUEUE_ITEMS:
+            raise SafeError('A queue can contain at most %d entries.' % MAX_QUEUE_ITEMS)
+        if pos == len(text):
+            break
+        pos += 1
+    # A URL followed by unquoted fields may itself include their commas. Reject
+    # any such ambiguous interpretation rather than silently changing the link.
+    for i, entry in enumerate(entries):
+        if quoted[i] or not entry.lower().startswith(('https://', 'http://')):
+            continue
+        candidate = entry
+        for j in range(i + 1, len(entries)):
+            if quoted[j]:
+                break
+            candidate += ',' + entries[j]
+            try:
+                parse_model_input(candidate)
+            except SafeError:
+                continue
+            raise SafeError('Ambiguous commas: quote the URL before or containing them.')
+    return entries
+
+
+def report_error(exc, token):
+    # Only SafeError has intentionally useful messages. Never print arbitrary
+    # OS, HTTP, or library exception strings, which can include secrets/URLs.
+    if isinstance(exc, SafeError):
+        return clean_text(str(exc), token, 500)
+    return 'Operation failed; check access, network, disk space, and local state.'
+
+
+def check_destination_again(entry, args, token):
+    """Ensure the reviewed pathname still identifies the safe open directory."""
+    fd = entry['fd']
+    original = os.fstat(fd)
+    if original.st_uid != os.geteuid() or original.st_mode & 0o022:
+        raise SafeError('Destination directory permissions changed; transfer refused.')
+    try:
+        fresh = safe_dir(entry['path'])
+    except (OSError, SafeError):
+        raise SafeError('Destination directory changed or is unsafe; transfer refused.') from None
+    try:
+        current = os.fstat(fresh)
+        if (original.st_dev, original.st_ino) != (current.st_dev, current.st_ino):
+            raise SafeError('Destination directory changed since review; transfer refused.')
+    finally:
+        os.close(fresh)
+    if entry['category'] is not None:
+        root = entry['root']
+        try:
+            rootfd = safe_dir(root)
+        except (OSError, SafeError):
+            raise SafeError('Model root changed or is unsafe; transfer refused.') from None
+        os.close(rootfd)
+        sources = configured_path_sources(root, args.comfy_dir, args.extra_model_paths_config)
+        if args.ignore_extra_paths:
+            sources = []
+        configured = load_configured_category_paths(entry['category'], sources, token)
+        check_other_known_paths(root, entry['category'], configured, entry['path'], entry['file']['name'], token)
+    if exists_at(fd, entry['file']['name']):
+        raise AlreadyExists('Destination already exists; skipped without overwriting.')
+
+
+def queue_names(name):
+    return {name, name + '.part', name + '.part.meta', name + '.part.lock'}
+
+
+def prepare_queue(entries, client, args, token, queue):
+    """Gather choices and hold selected directories until the run ends."""
+    reserved = []
+    selected_root = None
+    queue.extend({'index': index, 'status': 'not attempted'} for index in range(1, len(entries) + 1))
+    for item, raw in zip(queue, entries):
+        index = item['index']
+        item['status'] = 'preparing'
+        fd = None
+        print('\nPreparing item %d of %d:' % (index, len(entries)))
+        try:
+            model_id, version_id = parse_model_input(raw)
+            model, version, file = resolve_selection(client, model_id, version_id, token, display_review=False)
+            item.update(model=model, version=version, file=file)
+            manual = 'Enter another existing destination directory'
+            options = list(MODEL_CATEGORIES) + [manual]
+            suggestion = suggest_category(model, file)
+            default = options.index(suggestion) + 1 if suggestion in options else None
+            if default is None:
+                print('File type is unclear; choose a destination explicitly.')
+            selected = choose(options, 'Destination:', lambda x: x, default=default)
+            category = None if selected == manual else selected
+            root = None
+            if category is None:
+                fd, path = open_destination(None, None, token)
+            else:
+                if args.models_dir is not None:
+                    root = args.models_dir
+                elif args.comfy_dir is not None:
+                    root = os.path.join(normalized_input_path(args.comfy_dir), 'models')
+                else:
+                    root = selected_root if selected_root is not None else select_models_root(token)
+                root = normalized_input_path(root)
+                sources = configured_path_sources(root, args.comfy_dir, args.extra_model_paths_config)
+                if args.ignore_extra_paths:
+                    sources = []
+                fd, path = open_configured_destination(root, category, sources, token, file['name'])
+                selected_root = root
+            item.update(path=path, category=category, root=root)
+            if exists_at(fd, file['name']):
+                raise AlreadyExists('Destination already exists; skipped without overwriting.')
+            identity = os.fstat(fd)
+            name = file['name']
+            for device, inode, other_name in reserved:
+                if ((identity.st_dev, identity.st_ino) == (device, inode) and name != other_name and
+                        queue_names(name) & queue_names(other_name)):
+                    raise SafeError('Filename conflicts with another queued file or its download state.')
+            item['free'] = available_bytes(fd)
+            item['partial'] = (exists_at(fd, name + '.part') or exists_at(fd, name + '.part.meta'))
+            item['fd'] = fd  # the queue owns it as soon as this assignment completes
+            item['status'] = 'ready'
+            reserved.append((identity.st_dev, identity.st_ino, name))
+        except InputCancelled:
+            raise
+        except AlreadyExists as exc:
+            item.update(status='skipped', detail=report_error(exc, token))
+        except CleanupError as exc:
+            item.update(status='failed', detail=report_error(exc, token))
+            raise
+        except (SafeError, OSError, http.client.HTTPException, UnicodeError) as exc:
+            item.update(status='failed', detail=report_error(exc, token))
+        finally:
+            if fd is not None and item.get('fd') != fd:
+                os.close(fd)
+
+
+def print_queue_review(queue, client, token):
+    print('\nQueue review:')
+    for item in queue:
+        print('\nItem %d:' % item['index'])
+        if 'model' in item:
+            model, version, file = item['model'], item['version'], item['file']
+            print_model_review(client, model, version, token)
+            metadata = file.get('metadata') if isinstance(file.get('metadata'), dict) else {}
+            print('Selected version ID: %s' % clean_text(version.get('id'), token))
+            print('Selected file: %s | ID %s | format %s | precision %s | size %s KB (estimate)' % (
+                clean_text(file.get('name'), token, 220), clean_text(file.get('id'), token),
+                clean_text(metadata.get('format'), token), clean_text(metadata.get('fp'), token),
+                clean_text(file.get('sizeKB'), token)))
+            file_format = metadata.get('format')
+            if (not file['name'].lower().endswith('.safetensors') or
+                    (isinstance(file_format, str) and file_format.lower() not in ('safetensor', 'safetensors'))):
+                print('Warning: filename or metadata indicates a non-safetensors format; it may be unsafe.')
+        if 'path' in item:
+            print('Destination: %s / %s' % (clean_text(item['path'], token, 4096),
+                                           clean_text(item['file']['name'], token, 220)))
+        if item['status'] == 'ready':
+            print('Free space: %.2f GiB; 0.25 GiB is reserved.' % (item['free'] / (1024 ** 3)))
+            if item['partial']:
+                print('Partial state exists; it will resume only if the safety checks pass.')
+        else:
+            print('%s: %s' % (item['status'].capitalize(), item.get('detail', 'Not prepared.')))
+
+
+def print_queue_results(queue, token):
+    print('\nQueue results:')
+    for item in queue:
+        status = item['status']
+        if status in ('preparing', 'ready'):
+            status = 'not attempted'
+        detail = item.get('detail')
+        file = item.get('file')
+        label = (' | ' + clean_text(file.get('name'), token, 220)) if isinstance(file, dict) else ''
+        print('  Item %d%s: %s%s' % (item['index'], label, status, ' - ' + detail if detail else ''))
+
+
+def run_queue(queue, client, args, token):
+    for item in queue:
+        if item['status'] != 'ready':
+            continue
+        print('\nDownloading item %d:' % item['index'])
+        try:
+            check_destination_again(item, args, token)
+            download(client, item['fd'], item['version']['id'], item['file'])
+            item['status'] = 'downloaded (SHA256 verified)' if expected_hash(item['file']) else 'downloaded (no SHA256 verification)'
+        except InputCancelled:
+            item.update(status='not attempted', detail='Input ended; cancelled.')
+            raise
+        except AlreadyExists as exc:
+            item.update(status='skipped', detail=report_error(exc, token))
+        except CleanupError as exc:
+            item.update(status='failed', detail=report_error(exc, token))
+            raise
+        except (SafeError, OSError, http.client.HTTPException, UnicodeError) as exc:
+            item.update(status='failed', detail=report_error(exc, token) +
+                        ' Inspect final and partial files before retrying.')
+        except KeyboardInterrupt:
+            item.update(status='interrupted', detail='Inspect final and partial files before retrying.')
+            raise
+        except Exception:
+            item.update(status='failed', detail='Unexpected error; inspect final and partial files before retrying.')
+            raise
+    return 1 if any(item['status'] == 'failed' for item in queue) else 0
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Download one selected Civitai model file safely.')
+    parser = argparse.ArgumentParser(description='Download selected Civitai model files safely.')
     parser.add_argument('--models-dir', help='Existing model root (otherwise check common ComfyUI locations)')
     parser.add_argument('--comfy-dir', help='ComfyUI installation directory, for its default paths and configuration')
     parser.add_argument('--extra-model-paths-config', action='append', default=[],
@@ -1176,58 +1475,51 @@ def main(argv=None):
     if comfy_extra_paths.yaml is None:
         print('Error: PyYAML is not installed; see the README for setup.', file=sys.stderr)
         return 1
+    queue = []
+    token = ''
     try:
         token = obtain_token()
         nsfw = select_nsfw_mode(args.nsfw)
-        model_id, version_id = parse_model_input(input('Model page URL or numeric MODEL VERSION ID: '))
-        client = SecureClient(token, nsfw=nsfw)
-        model, version, file = resolve_selection(client, model_id, version_id, token)
-        metadata = file.get('metadata') if isinstance(file.get('metadata'), dict) else {}
-        file_format = metadata.get('format')
-        if (not file['name'].lower().endswith('.safetensors') or
-                (isinstance(file_format, str) and file_format.lower() not in ('safetensor', 'safetensors'))):
-            print('Warning: filename or metadata indicates a non-safetensors format; it may be unsafe.')
-        manual = 'Enter another existing destination directory'
-        options = list(MODEL_CATEGORIES) + [manual]
-        suggestion = suggest_category(model, file)
-        default = options.index(suggestion) + 1 if suggestion in options else None
-        if default is None:
-            print('File type is unclear; choose a destination explicitly.')
-        selected = choose(options, 'Destination:', lambda x: x, default=default)
-        category = None if selected == manual else selected
-        if category is None:
-            destfd, dest_path = open_destination(None, None, token)
-        else:
-            if args.models_dir is not None:
-                models_dir = args.models_dir
-            elif args.comfy_dir is not None:
-                models_dir = os.path.join(normalized_input_path(args.comfy_dir), 'models')
-            else:
-                models_dir = select_models_root(token)
-            sources = configured_path_sources(models_dir, args.comfy_dir, args.extra_model_paths_config)
-            if args.ignore_extra_paths:
-                print('Ignoring extra model paths at your request; verify the destination.')
-                sources = []
-            destfd, dest_path = open_configured_destination(models_dir, category, sources, token, file['name'])
         try:
-            print('Destination: %s / %s' % (clean_text(dest_path, token, 4096), file['name']))
-            print('Free space: %.2f GiB; 0.25 GiB is reserved.' % (available_bytes(destfd) / (1024 ** 3)))
-            if not ask_yes_no('Download this file now?', default=False):
-                print('Cancelled; no model file downloaded.')
-                return 1
-            download(client, destfd, version['id'], file)
-        finally:
-            os.close(destfd)
-        return 0
+            text = input('Model page URL or numeric MODEL VERSION ID (comma-separated for a queue): ')
+        except EOFError:
+            raise InputCancelled('Input ended; cancelled.') from None
+        entries = parse_queue_input(text)
+        client = SecureClient(token, nsfw=nsfw)
+        if args.ignore_extra_paths:
+            print('Ignoring extra model paths at your request; verify the destination.')
+        prepare_queue(entries, client, args, token, queue)
+        print_queue_review(queue, client, token)
+        if not any(item['status'] == 'ready' for item in queue):
+            return 1 if any(item['status'] == 'failed' for item in queue) else 0
+        if not ask_yes_no('Download the ready items now?', default=False):
+            print('Cancelled; no model file downloaded.')
+            return 1
+        return run_queue(queue, client, args, token)
     except KeyboardInterrupt:
         print('\nInterrupted. Safe partial files, if any, were retained.', file=sys.stderr)
         return 130
     except SafeError as exc:
-        print('Error: %s' % exc, file=sys.stderr)
+        print('Error: %s' % report_error(exc, token), file=sys.stderr)
         return 1
     except Exception:
         print('Error: operation failed; check access, network, disk space, and local state. Partial files were retained if created.', file=sys.stderr)
         return 1
+    finally:
+        try:
+            if queue:
+                print_queue_results(queue, token)
+        finally:
+            cleanup_failed = False
+            for item in queue:
+                if 'fd' in item:
+                    try:
+                        os.close(item['fd'])
+                    except OSError:
+                        cleanup_failed = True
+            if cleanup_failed:
+                print('Error: could not close a destination descriptor; inspect local files.', file=sys.stderr)
+                return 1
 
 
 if __name__ == '__main__':
