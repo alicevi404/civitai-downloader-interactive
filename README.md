@@ -21,11 +21,31 @@ uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-To experiment, point the script at an **existing** model root you own:
+To experiment, start the script and choose a model folder:
+
+```bash
+.venv/bin/python civitai_download.py
+```
+
+The script checks a small set of common ComfyUI locations and suggests model
+roots that have the expected installation files. It does not scan the whole
+computer. Select a suggested root or enter an existing root manually. You can
+also specify a root directly:
 
 ```bash
 .venv/bin/python civitai_download.py --models-dir /path/to/comfyui/models
 ```
+
+It suggests a category only when the selected Civitai file and model metadata
+give a known hint. You can select a different category or enter an existing
+destination directory. Enter accepts a displayed suggestion; an unknown type
+requires an explicit choice. For a model link without a version, the first
+listed version is suggested and can be changed.
+
+Discovery does **not** yet read `extra_model_paths.yaml`, runtime flags, or
+custom-node configuration. If ComfyUI uses different model paths, enter the
+correct existing root or destination manually. Locations are not remembered
+yet. A discovered folder is a suggestion, not proof of the running setup.
 
 A hidden token prompt defaults to memory-only storage. Optional local token
 storage is plaintext in a user-only configuration directory. Never put tokens
@@ -44,8 +64,8 @@ the file is checked before it is saved. Non-terminal output uses plain updates.
 
 ## Planned, not yet implemented
 
-ComfyUI path detection and broader model types, multiple-link queues,
-`--nsfw` and interactive NSFW mode, saved preferences, trigger words and license
-display, and keeping completed-download state outside model
-folders. Until implemented and tested, none of these is available in the new
-script. Use the existing working installation if you depend on it.
+Reading configured extra model paths, saved preferences, multiple-link queues,
+`--nsfw` and interactive NSFW mode, trigger words and license display, and
+keeping completed-download state outside model folders. Until implemented and
+tested, none of these is available in the new script. Use the existing working
+installation if you depend on it.

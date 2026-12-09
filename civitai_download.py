@@ -27,6 +27,8 @@ import warnings
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 
+from comfy_discovery import MODEL_CATEGORIES, discover_model_roots, suggest_category
+
 try:
     from tqdm import tqdm
 except ModuleNotFoundError as exc:
@@ -302,13 +304,20 @@ def archive_magic(data):
             or len(data) >= 262 and data[257:262] == b'ustar')
 
 
-def choose(items, title, render):
+def choose(items, title, render, default=None):
     if not isinstance(items, list) or not items or len(items) > 10000:
         raise SafeError('No usable choices were returned.')
+    if default is not None and (type(default) is not int or not 1 <= default <= len(items)):
+        raise SafeError('Invalid default selection.')
     print(title)
     for i, item in enumerate(items, 1):
-        print('  %d. %s' % (i, render(item)))
-    value = input('Select number: ').strip()
+        print('  %d. %s%s' % (i, render(item), ' (suggested)' if i == default else ''))
+    try:
+        value = input('Select number%s: ' % (' [%d]' % default if default is not None else '')).strip()
+    except EOFError:
+        raise SafeError('Input ended; cancelled.') from None
+    if not value and default is not None:
+        return items[default - 1]
     if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= len(items):
         raise SafeError('Invalid selection.')
     return items[int(value) - 1]
@@ -322,7 +331,7 @@ def resolve_selection(client, model_id, version_id, token):
             raise SafeError('Model identity mismatch.')
         versions = model.get('modelVersions')
         choice = choose(versions, 'Available versions:', lambda x: '%s (ID %s; base %s)' % (
-            clean_text(x.get('name'), token), clean_text(x.get('id'), token), clean_text(x.get('baseModel'), token)) if isinstance(x, dict) else 'invalid')
+            clean_text(x.get('name'), token), clean_text(x.get('id'), token), clean_text(x.get('baseModel'), token)) if isinstance(x, dict) else 'invalid', default=1)
         if not isinstance(choice, dict):
             raise SafeError('Invalid version metadata.')
         version_id = positive_id(choice.get('id'))
@@ -817,9 +826,69 @@ def download(client, dirfd, version_id, file):
                 os.close(fd)
 
 
+def ask_existing_directory(prompt):
+    try:
+        value = input(prompt).strip()
+    except EOFError:
+        raise SafeError('Input ended; cancelled.') from None
+    if not value:
+        raise SafeError('No directory selected; cancelled.')
+    return os.path.abspath(os.path.expanduser(value))
+
+
+def select_models_root(token):
+    # Discovery is deliberately bounded and does not inspect external YAML or
+    # runtime overrides. A user must choose or enter the actual model root.
+    roots = discover_model_roots()
+    print('Only common ComfyUI locations are checked; custom model paths are not read yet.')
+    if not roots:
+        print('No standard ComfyUI model directory found in those locations.')
+        return ask_existing_directory('Enter an existing model root: ')
+    manual = 'Enter a different existing model root'
+    options = list(roots) + [manual]
+    selected = choose(options, 'Possible ComfyUI model roots:',
+                      lambda x: clean_text(x, token, 4096), default=1 if len(roots) == 1 else None)
+    if selected == manual:
+        return ask_existing_directory('Enter an existing model root: ')
+    return str(selected)
+
+
+def open_destination(models_dir, category, token):
+    """Open the selected directory without following symlinks."""
+    if category is None:
+        path = ask_existing_directory('Enter an existing destination directory: ')
+        try:
+            return safe_dir(path), path
+        except FileNotFoundError:
+            raise SafeError('Destination does not exist: %s' % clean_text(path, token, 4096)) from None
+    if category not in MODEL_CATEGORIES:
+        raise SafeError('Unknown destination category.')
+    root = os.path.abspath(os.path.expanduser(models_dir))
+    try:
+        basefd = safe_dir(root)
+    except FileNotFoundError:
+        raise SafeError('Model root does not exist: %s' % clean_text(root, token, 4096)) from None
+    try:
+        try:
+            os.mkdir(category, 0o700, dir_fd=basefd)
+        except FileExistsError:
+            pass
+        destfd = os.open(category, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=basefd)
+    finally:
+        os.close(basefd)
+    try:
+        st = os.fstat(destfd)
+        if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+            raise SafeError('Destination directory must be owned by you and not writable by others.')
+        return destfd, os.path.join(root, category)
+    except BaseException:
+        os.close(destfd)
+        raise
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Download one selected Civitai model file safely.')
-    parser.add_argument('--models-dir', required=True, help='Existing model root containing checkpoints, loras and vae')
+    parser.add_argument('--models-dir', help='Existing model root (otherwise check common ComfyUI locations)')
     args = parser.parse_args(argv)
     if tqdm is None:
         print('Error: tqdm is not installed; see the README for setup.', file=sys.stderr)
@@ -828,31 +897,24 @@ def main(argv=None):
         token = obtain_token()
         model_id, version_id = parse_model_input(input('Model page URL or numeric MODEL VERSION ID: '))
         client = SecureClient(token)
-        _model, version, file = resolve_selection(client, model_id, version_id, token)
+        model, version, file = resolve_selection(client, model_id, version_id, token)
         metadata = file.get('metadata') if isinstance(file.get('metadata'), dict) else {}
         file_format = metadata.get('format')
         if (not file['name'].lower().endswith('.safetensors') or
                 (isinstance(file_format, str) and file_format.lower() not in ('safetensor', 'safetensors'))):
             print('Warning: filename or metadata indicates a non-safetensors format; it may be unsafe.')
-        dest = choose(['checkpoints', 'loras', 'vae'], 'Destination:', lambda x: x)
-        models_dir = os.path.abspath(os.path.expanduser(args.models_dir))
+        manual = 'Enter another existing destination directory'
+        options = list(MODEL_CATEGORIES) + [manual]
+        suggestion = suggest_category(model, file)
+        default = options.index(suggestion) + 1 if suggestion in options else None
+        if default is None:
+            print('File type is unclear; choose a destination explicitly.')
+        selected = choose(options, 'Destination:', lambda x: x, default=default)
+        category = None if selected == manual else selected
+        models_dir = (args.models_dir if args.models_dir is not None else select_models_root(token)) if category is not None else None
+        destfd, dest_path = open_destination(models_dir, category, token)
         try:
-            basefd = safe_dir(models_dir)
-        except FileNotFoundError:
-            raise SafeError('Model root does not exist: %s' % clean_text(models_dir, token, 4096)) from None
-        try:
-            try:
-                os.mkdir(dest, 0o700, dir_fd=basefd)
-            except FileExistsError:
-                pass
-            destfd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=basefd)
-        finally:
-            os.close(basefd)
-        try:
-            st = os.fstat(destfd)
-            if st.st_uid != os.geteuid() or st.st_mode & 0o022:
-                raise SafeError('Destination directory must be owned by you and not writable by others.')
-            print('Destination: %s / %s / %s' % (clean_text(models_dir, token, 4096), dest, file['name']))
+            print('Destination: %s / %s' % (clean_text(dest_path, token, 4096), file['name']))
             print('Free space: %.2f GiB; 0.25 GiB is reserved.' % (available_bytes(destfd) / (1024 ** 3)))
             if not ask_yes_no('Download this file now?', default=False):
                 print('Cancelled; no model file downloaded.')
