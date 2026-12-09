@@ -140,6 +140,7 @@ class FirstRunTests(unittest.TestCase):
     def main_with_mocked_selection(self, models_dir, choices):
         output = io.StringIO()
         with mock.patch.object(cli, 'obtain_token', return_value=TOKEN), \
+             mock.patch.object(cli, 'select_nsfw_mode', return_value=False), \
              mock.patch.object(cli, 'resolve_selection', return_value=(MODEL, VERSION, FILES[2])), \
              mock.patch('builtins.input', side_effect=choices), \
              contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):

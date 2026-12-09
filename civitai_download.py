@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 
 from comfy_discovery import MODEL_CATEGORIES, discover_model_roots, suggest_category
 import comfy_extra_paths
+import nsfw_preferences
 
 try:
     from tqdm import tqdm
@@ -39,6 +40,7 @@ except ModuleNotFoundError as exc:
 
 API_HOST = 'civitai.com'
 API_BASE = 'https://civitai.com/api/v1/'
+NSFW_HOST = 'civitai.red'
 TIMEOUT = 30
 MAX_REDIRECTS = 5
 MAX_METADATA = 4 * 1024 * 1024
@@ -74,7 +76,7 @@ def contains_token_or_unbounded_encoding(value, token):
     return True
 
 
-def valid_url(url, initial=False, token=None):
+def valid_url(url, initial=False, token=None, initial_host=API_HOST):
     if not isinstance(url, str) or len(url) > 16384 or any(ord(c) < 32 or ord(c) == 127 for c in url):
         raise SafeError('Invalid HTTPS address.')
     if contains_token_or_unbounded_encoding(url, token):
@@ -89,7 +91,8 @@ def valid_url(url, initial=False, token=None):
         host = host.encode('idna').decode('ascii').lower()
         if host.endswith('.') or '%' in host or any(c.isspace() for c in host):
             raise ValueError
-        if initial and (host != API_HOST or p.netloc.lower() not in (API_HOST, API_HOST + ':443')):
+        if initial and (initial_host not in (API_HOST, NSFW_HOST) or host != initial_host or
+                        p.netloc.lower() not in (initial_host, initial_host + ':443')):
             raise ValueError
         if not p.path.startswith('/') and p.path:
             raise ValueError
@@ -131,8 +134,13 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class SecureClient:
-    def __init__(self, token, connection_factory=None):
+    def __init__(self, token, connection_factory=None, *, nsfw=False):
+        if type(nsfw) is not bool:
+            raise ValueError('Mode must be a boolean.')
         self.token = token
+        self.nsfw = nsfw
+        self.api_host = NSFW_HOST if nsfw else API_HOST
+        self.api_base = 'https://%s/api/v1/' % self.api_host
         self.connection_factory = connection_factory or PinnedHTTPSConnection
         # create_default_context() honors SSLKEYLOGFILE, which would leak TLS
         # session secrets. PROTOCOL_TLS_CLIENT verifies certificates/hostnames.
@@ -143,8 +151,8 @@ class SecureClient:
         return self.open(url, metadata=True)
 
     def open(self, url, headers=None, *, metadata=False):
-        # Every initial API/file URL must be on exactly civitai.com. No proxy is used.
-        valid_url(url, initial=True, token=self.token)
+        # Every initial API/file URL must use the selected exact origin. No proxy is used.
+        valid_url(url, initial=True, token=self.token, initial_host=self.api_host)
         forwarded = {}
         for key, value in (headers or {}).items():
             if not isinstance(key, str) or not isinstance(value, str):
@@ -159,8 +167,9 @@ class SecureClient:
             forwarded[lower] = value
         send_auth = True
         for hop in range(MAX_REDIRECTS + 1):
-            host, path = valid_url(url, initial=(metadata or hop == 0), token=self.token)
-            if host != API_HOST:
+            host, path = valid_url(url, initial=(metadata or hop == 0), token=self.token,
+                                   initial_host=self.api_host)
+            if host != self.api_host:
                 send_auth = False  # permanently strip, even if a later hop returns
             reqheaders = {'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity'}
             for key, value in forwarded.items():
@@ -181,7 +190,7 @@ class SecureClient:
                 if not location or hop == MAX_REDIRECTS:
                     raise SafeError('Invalid redirect or redirect limit exceeded.')
                 url = urljoin(url, location)
-                valid_url(url, initial=metadata, token=self.token)
+                valid_url(url, initial=metadata, token=self.token, initial_host=self.api_host)
             except Exception:
                 conn.close()
                 raise
@@ -218,7 +227,7 @@ def check_encoding(response):
 
 
 def api_json(client, path):
-    response = client.open_metadata(API_BASE + path)
+    response = client.open_metadata(getattr(client, 'api_base', API_BASE) + path)
     try:
         if response.status != 200:
             raise SafeError('The API request failed (HTTP status %d).' % response.status)
@@ -258,7 +267,10 @@ def parse_model_input(text):
     text = text.strip()
     if re.fullmatch(r'[0-9]+', text):
         return None, positive_id(text)
-    valid_url(text, initial=True)
+    try:
+        valid_url(text, initial=True, initial_host=API_HOST)
+    except SafeError:
+        valid_url(text, initial=True, initial_host=NSFW_HOST)
     p = urlsplit(text)
     match = re.fullmatch(r'/models/([1-9][0-9]*)(?:/[^/]*)?/?', p.path)
     if not match:
@@ -324,6 +336,35 @@ def choose(items, title, render, default=None):
     return items[int(value) - 1]
 
 
+def selected_download_url(client, url, token):
+    """Validate a file-specific URL and, if necessary, change only its origin."""
+    if not getattr(client, 'nsfw', False):
+        valid_url(url, initial=True, token=token, initial_host=API_HOST)
+        return url
+    try:
+        valid_url(url, initial=True, token=token, initial_host=NSFW_HOST)
+        return url
+    except SafeError:
+        # Accept a canonical .com file URL returned by the API if present.
+        # Revalidate the entire URL before changing just the exact hostname.
+        valid_url(url, initial=True, token=token, initial_host=API_HOST)
+        parts = urlsplit(url)
+        start = url.find('://') + 3
+        end = start + len(parts.netloc)
+        port = ':443' if parts.netloc.lower().endswith(':443') else ''
+        result = url[:start] + NSFW_HOST + port + url[end:]
+        valid_url(result, initial=True, token=token, initial_host=NSFW_HOST)
+        return result
+
+
+def nsfw_marker():
+    label = 'NSFW MODE'
+    if (sys.stdout.isatty() and 'NO_COLOR' not in os.environ and
+            os.environ.get('TERM') not in (None, '', 'dumb')):
+        return '\x1b[31m' + label + '\x1b[0m'
+    return label
+
+
 def resolve_selection(client, model_id, version_id, token):
     model = None
     if model_id and not version_id:
@@ -346,9 +387,12 @@ def resolve_selection(client, model_id, version_id, token):
         model = api_json(client, 'models/%d' % actual_model_id)
     if positive_id(model.get('id')) != actual_model_id:
         raise SafeError('Model identity mismatch.')
-    print('Model: %s | Type: %s | Version: %s | Base: %s' % (
+    review = 'Model: %s | Type: %s | Version: %s | Base: %s' % (
         clean_text(model.get('name'), token), clean_text(model.get('type'), token),
-        clean_text(version.get('name'), token), clean_text(version.get('baseModel'), token)))
+        clean_text(version.get('name'), token), clean_text(version.get('baseModel'), token))
+    if getattr(client, 'nsfw', False):
+        review += ' | ' + nsfw_marker()
+    print(review)
     def describe(f):
         if not isinstance(f, dict):
             return 'invalid file'
@@ -363,7 +407,7 @@ def resolve_selection(client, model_id, version_id, token):
     positive_id(file.get('id'))
     filename_ok(file.get('name'), token)
     reject_archive(file)
-    valid_url(file.get('downloadUrl'), initial=True, token=token)
+    selected_download_url(client, file.get('downloadUrl'), token)
     expected_hash(file)
     return model, version, file
 
@@ -516,6 +560,26 @@ def obtain_token():
     return token
 
 
+def select_nsfw_mode(explicit):
+    # Flags are session-only. The interactive answer becomes the local default.
+    if explicit is not None:
+        return explicit
+    can_save = True
+    try:
+        saved = nsfw_preferences.read_preference(token_dir, open_regular)
+    except (OSError, SafeError, nsfw_preferences.PreferenceError):
+        saved = False
+        can_save = False
+        print('Could not safely read the local mode preference; using an off default for this run.', file=sys.stderr)
+    selected = ask_yes_no('Enable NSFW mode?', default=saved)
+    if can_save:
+        try:
+            nsfw_preferences.write_preference(selected, token_dir, open_regular, same_inode)
+        except (OSError, SafeError, nsfw_preferences.PreferenceError):
+            print('Could not safely save the mode preference; using this choice for this run.', file=sys.stderr)
+    return selected
+
+
 def exists_at(dirfd, name):
     try:
         os.stat(name, dir_fd=dirfd, follow_symlinks=False)
@@ -628,8 +692,7 @@ def download(client, dirfd, version_id, file):
     reject_archive(file)
     file_id = positive_id(file.get('id'))
     version_id = positive_id(version_id)
-    url = file.get('downloadUrl')
-    valid_url(url, initial=True, token=client.token)
+    url = selected_download_url(client, file.get('downloadUrl'), client.token)
     expected = expected_hash(file)
     part, meta, lockname = name + '.part', name + '.part.meta', name + '.part.lock'
     identity = {'version_id': version_id, 'file_id': file_id, 'filename': name,
@@ -1018,6 +1081,11 @@ def main(argv=None):
                         help='Additional ComfyUI YAML configuration file; can be repeated')
     parser.add_argument('--ignore-extra-paths', action='store_true',
                         help='Do not read extra model-path configurations')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--nsfw', dest='nsfw', action='store_const', const=True, default=None,
+                       help='Enable NSFW mode for this run without changing the saved preference')
+    modes.add_argument('--no-nsfw', dest='nsfw', action='store_const', const=False,
+                       help='Disable NSFW mode for this run without changing the saved preference')
     args = parser.parse_args(argv)
     if args.ignore_extra_paths and args.extra_model_paths_config:
         parser.error('--ignore-extra-paths cannot be combined with --extra-model-paths-config')
@@ -1029,8 +1097,9 @@ def main(argv=None):
         return 1
     try:
         token = obtain_token()
+        nsfw = select_nsfw_mode(args.nsfw)
         model_id, version_id = parse_model_input(input('Model page URL or numeric MODEL VERSION ID: '))
-        client = SecureClient(token)
+        client = SecureClient(token, nsfw=nsfw)
         model, version, file = resolve_selection(client, model_id, version_id, token)
         metadata = file.get('metadata') if isinstance(file.get('metadata'), dict) else {}
         file_format = metadata.get('format')

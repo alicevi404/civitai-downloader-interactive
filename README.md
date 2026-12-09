@@ -85,6 +85,41 @@ Partial downloads and their safety state can remain in the destination, along
 with a lock file. The destination must be user-owned, not group/world-writable,
 and its path cannot contain symlinks.
 
+## NSFW mode
+
+After the token prompt, choose whether to enable NSFW mode. The first default is
+off; the answer is remembered for the next interactive run. Press Enter to use
+the displayed default, or answer yes or no to change it. The preference contains
+only the mode setting and is stored in `~/.config/civitai-safe/preferences.json`,
+separately from the optional token. It is not stored in the repository or model
+folders. Copies of this script run under the same user account share that
+preference. If it cannot be read or saved safely, the script reports this and
+uses the current choice for this run. A failed save may already have changed
+the file; check the displayed default next time.
+
+For a one-run override without changing the saved preference, use either:
+
+```bash
+.venv/bin/python civitai_download.py --nsfw
+.venv/bin/python civitai_download.py --no-nsfw
+```
+
+NSFW mode uses `civitai.red` for API metadata and the initial file request;
+otherwise the script uses `civitai.com`. Links from either domain are accepted
+as model input, but a pasted link does not change the selected mode. The chosen
+file's path and query are preserved. If NSFW metadata returns a canonical
+`civitai.com` file link, only its validated hostname is changed to
+`civitai.red`. The authorization header is never forwarded after a redirect
+leaves the selected origin. Metadata redirects cannot leave that origin.
+
+The model review line shows `NSFW MODE` in red on supported terminals, or as
+plain text otherwise; set `NO_COLOR` to disable color. This label identifies the
+mode, not the model's content rating. Civitai account permissions and regional
+restrictions still apply; neither mode is a guaranteed content filter. Public
+endpoints were checked, but authenticated `.red` downloads need testing with
+the user's own permitted account. Changing modes can prevent a partial download
+from resuming because its request URL no longer matches the saved identity.
+
 The terminal progress bar shows the filename, transferred bytes, speed and
 elapsed time. It shows a percentage and estimated remaining time when the
 server provides a total size. A complete bar means transfer is complete;
@@ -92,7 +127,6 @@ the file is checked before it is saved. Non-terminal output uses plain updates.
 
 ## Planned, not yet implemented
 
-Saved preferences, multiple-link queues, `--nsfw` and interactive NSFW mode,
-trigger words and license display, and keeping completed-download state outside
-model folders. Until implemented and tested, none of these is available in the
-new script. Use the existing working installation if you depend on it.
+Remembering other preferences, multiple-link queues, trigger words and license
+display, and keeping completed-download state outside model folders are not
+implemented yet. Use the existing working installation if you depend on it.

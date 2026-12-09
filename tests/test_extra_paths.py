@@ -302,6 +302,7 @@ c:
         file = {**fixtures.model_file(), 'type': 'Model', 'metadata': {'format': 'SafeTensor'}}
         output = io.StringIO()
         with mock.patch.object(cli, 'obtain_token', return_value=fixtures.TOKEN), \
+                mock.patch.object(cli, 'select_nsfw_mode', return_value=False), \
                 mock.patch.object(cli, 'resolve_selection', return_value=(model, version, file)), \
                 mock.patch.object(cli, 'download') as download, \
                 mock.patch('builtins.input', side_effect=['9', '', '2', 'no']), \
@@ -319,6 +320,7 @@ c:
         file = {**fixtures.model_file(), 'type': 'Model', 'metadata': {'format': 'SafeTensor'}}
         output = io.StringIO()
         with mock.patch.object(cli, 'obtain_token', return_value=fixtures.TOKEN), \
+                mock.patch.object(cli, 'select_nsfw_mode', return_value=False), \
                 mock.patch.object(cli, 'resolve_selection', return_value=(model, {'id': 9}, file)), \
                 mock.patch.object(cli, 'download') as download, \
                 mock.patch('builtins.input', side_effect=['9', '', '2', 'no']), \
@@ -349,6 +351,7 @@ c:
         file = {**fixtures.model_file(), 'type': 'Model', 'metadata': {'format': 'SafeTensor'}}
         output = io.StringIO()
         with mock.patch.object(cli, 'obtain_token', return_value=fixtures.TOKEN), \
+                mock.patch.object(cli, 'select_nsfw_mode', return_value=False), \
                 mock.patch.object(cli, 'resolve_selection', return_value=(model, {'id': 9}, file)), \
                 mock.patch.object(cli, 'download') as download, \
                 mock.patch('builtins.input', side_effect=['9', '', 'no']), \

@@ -318,6 +318,7 @@ class InputAndMetadataTests(unittest.TestCase):
                 stdout = io.StringIO()
                 with mock.patch.object(cli.getpass, 'getpass', return_value=TOKEN), \
                      mock.patch.object(cli, 'read_saved_token', return_value=None), \
+                     mock.patch.object(cli, 'select_nsfw_mode', return_value=False), \
                      mock.patch.object(cli, 'SecureClient', return_value=client), \
                      mock.patch('builtins.input', side_effect=inputs), \
                      contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stdout):
@@ -451,6 +452,7 @@ class NetworkTests(unittest.TestCase):
         error = OSError('leak ' + TOKEN + ' https://civitai.com/?key=secret')
         stream = io.StringIO()
         with mock.patch.object(cli, 'obtain_token', return_value=TOKEN), \
+             mock.patch.object(cli, 'select_nsfw_mode', return_value=False), \
              mock.patch('builtins.input', return_value='1'), \
              mock.patch.object(cli, 'resolve_selection', side_effect=error), \
              contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
