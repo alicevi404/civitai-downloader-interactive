@@ -129,9 +129,26 @@ Check the version, file and destination before confirming.
 The script refuses to overwrite a final file, checks transfers and verifies a
 published SHA-256 when available. A matching hash does not prove a model is
 safe. Archive downloads are refused and nothing is extracted or loaded.
-Partial downloads and their safety state can remain in the destination, along
-with a lock file. The destination must be user-owned, not group/world-writable,
+Partial downloads and their `.part.meta` safety state can remain in the
+destination after an interruption or failure. New downloads do not create a
+separate lock file. The destination must be user-owned, not group/world-writable,
 and its path cannot contain symlinks.
+
+The script locks the destination directory during a transfer, so cooperating
+copies of this version allow only one download at a time into that directory.
+Locks are advisory: unrelated programs do not necessarily honor them. Linux
+filesystem and mount locking behavior varies, especially over network storage;
+do not assume coordination across machines or containers without testing the
+shared filesystem. If a directory lock cannot be acquired, the download fails
+without writing a partial file.
+
+Older versions use a different per-file `.part.lock` protocol. Stop all older
+downloader processes and do not use them on the same destination while using
+this version; the protocols cannot coordinate. Old `.part.lock` files are left
+untouched. Remove an old lock file manually only after verifying no older
+process is using that destination and verifying the file is really an old lock,
+not a model. Do not remove `.part` or `.part.meta` files if you may need to
+resume them.
 
 ## NSFW mode
 
@@ -175,6 +192,5 @@ the file is checked before it is saved. Non-terminal output uses plain updates.
 
 ## Planned, not yet implemented
 
-Remembering other preferences and keeping completed-download state outside model
-folders are not implemented yet. Use the existing working installation if you
-depend on it.
+Remembering other preferences is not implemented yet. Use the existing working
+installation if you depend on it.

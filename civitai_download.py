@@ -941,6 +941,37 @@ def room_check(dirfd, additional):
         raise SafeError('Insufficient disk space with the required 256 MiB reserve.')
 
 
+def lock_destination(dirfd):
+    """Lock a separately opened directory description for this transfer."""
+    try:
+        lockfd = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=dirfd)
+    except OSError:
+        raise SafeError('Cannot open the destination for locking; transfer refused.') from None
+    try:
+        def validate():
+            original, opened = os.fstat(dirfd), os.fstat(lockfd)
+            if ((original.st_dev, original.st_ino) != (opened.st_dev, opened.st_ino) or
+                    not stat.S_ISDIR(opened.st_mode) or opened.st_uid != os.geteuid() or
+                    opened.st_mode & 0o022):
+                raise SafeError('Destination changed or is unsafe; transfer refused.')
+        validate()
+        try:
+            fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SafeError('Another download owns the destination lock.') from None
+        except OSError:
+            raise SafeError('Cannot lock the destination filesystem; transfer refused.') from None
+        validate()
+        return lockfd
+    except BaseException:
+        try:
+            os.close(lockfd)
+        except OSError:
+            raise CleanupError('Could not close the destination lock; queue stopped.') from None
+        raise
+
+
 def download(client, dirfd, version_id, file):
     if tqdm is None:
         raise SafeError('tqdm is not installed; see the README for setup.')
@@ -950,17 +981,13 @@ def download(client, dirfd, version_id, file):
     version_id = positive_id(version_id)
     url = selected_download_url(client, file.get('downloadUrl'), client.token)
     expected = expected_hash(file)
-    part, meta, lockname = name + '.part', name + '.part.meta', name + '.part.lock'
+    part, meta = name + '.part', name + '.part.meta'
     identity = {'version_id': version_id, 'file_id': file_id, 'filename': name,
                 'expected_sha256': expected, 'url_sha256': hashlib.sha256(url.encode('utf-8')).hexdigest()}
     lock = pfd = mfd = None
     response = None
     try:
-        lock = open_regular(dirfd, lockname, os.O_RDWR | os.O_CREAT)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SafeError('Another download owns the lock for this file.') from None
+        lock = lock_destination(dirfd)
         if exists_at(dirfd, name):
             raise AlreadyExists('Destination already exists; refusing to overwrite.')
         has_part, has_meta = exists_at(dirfd, part), exists_at(dirfd, meta)

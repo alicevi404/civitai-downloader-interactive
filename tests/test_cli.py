@@ -85,9 +85,10 @@ class TransferTests(unittest.TestCase):
 
     def test_good_hash_and_restrictive_state(self):
         self.partial()
-        for suffix in ('.part', '.part.meta', '.part.lock'):
+        for suffix in ('.part', '.part.meta'):
             p = self.path().with_name('test.safetensors' + suffix)
             self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+        self.assertFalse(self.path().with_name('test.safetensors.part.lock').exists())
         self.resume(Response(206, BODY[4:], {'Content-Length': '4', 'Content-Range': 'bytes 4-7/8', 'ETag': '"v1"'}))
         self.assertEqual(self.path().read_bytes(), BODY)
         self.assertFalse(self.path().with_name('test.safetensors.part').exists())
@@ -220,7 +221,7 @@ class TransferTests(unittest.TestCase):
 
     def test_lock_exclusive(self):
         import fcntl
-        fd = cli.open_regular(self.dfd, 'test.safetensors.part.lock', os.O_CREAT | os.O_RDWR)
+        fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=self.dfd)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaisesRegex(cli.SafeError, 'lock'):
