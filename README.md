@@ -116,8 +116,16 @@ An exact manually entered directory without a category is not compared with
 other ComfyUI paths. Check the running ComfyUI configuration when in doubt.
 
 A hidden token prompt defaults to memory-only storage. Optional local token
-storage is plaintext in a user-only configuration directory. Never put tokens
-in the repository. Check the version, file and destination before confirming.
+storage is plaintext in a user-only configuration directory. Normally this is
+`~/.config/civitai-safe`, provided the home and `.config` directories are
+user-owned and not group- or world-writable. If the user-owned `.config` is
+group- or world-writable, the script instead uses the private `~/.civitai-safe`
+directory directly under the safe home directory. It does not read, migrate,
+change permissions on, or delete data in the unsafe `.config`. Once the fallback
+directory exists, the script keeps using it even if `.config` is later secured;
+it reports the fallback at startup. A fallback directory must be user-owned and
+private, and symlink components are refused. Never put tokens in the repository.
+Check the version, file and destination before confirming.
 The script refuses to overwrite a final file, checks transfers and verifies a
 published SHA-256 when available. A matching hash does not prove a model is
 safe. Archive downloads are refused and nothing is extracted or loaded.
@@ -130,9 +138,9 @@ and its path cannot contain symlinks.
 After the token prompt, choose whether to enable NSFW mode. The first default is
 off; the answer is remembered for the next interactive run. Press Enter to use
 the displayed default, or answer yes or no to change it. The preference contains
-only the mode setting and is stored in `~/.config/civitai-safe/preferences.json`,
-separately from the optional token. It is not stored in the repository or model
-folders. Copies of this script run under the same user account share that
+only the mode setting and is stored as `preferences.json` in the private local
+settings directory, separately from the optional token. It is not stored in the
+repository or model folders. Copies run with the same home directory share that
 preference. If it cannot be read or saved safely, the script reports this and
 uses the current choice for this run. A failed save may already have changed
 the file; check the displayed default next time.

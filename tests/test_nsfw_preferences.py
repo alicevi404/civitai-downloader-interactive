@@ -220,14 +220,15 @@ class PreferenceTests(unittest.TestCase):
             self.write(True)
         self.assertEqual(list(other.iterdir()), [])
 
-    def test_group_writable_config_directory_is_rejected(self):
+    def test_group_writable_config_directory_uses_private_fallback(self):
         self.make_state()
         self.state.parent.chmod(0o770)
-        with self.assertRaises(prefs.PreferenceError):
-            self.read()
-        with self.assertRaises(prefs.PreferenceError):
-            self.write(True)
+        self.assertIs(self.read(), False)
+        self.write(True)
+        self.assertIs(self.read(), True)
         self.assertFalse(self.pref.exists())
+        self.assertEqual(json.loads((self.home / '.civitai-safe/preferences.json').read_text()),
+                         {'nsfw': True})
 
     def test_private_modes_under_umasks_without_broadening(self):
         self.make_state()  # Independent of the per-case umask.

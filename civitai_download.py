@@ -8,6 +8,7 @@ for the complete license. This adaptation is also GPL-3.0; no warranty.
 This adaptation was modified on 9 December 2026.
 """
 import argparse
+import contextvars
 import fcntl
 import getpass
 import hashlib
@@ -583,29 +584,158 @@ def open_regular(dirfd, name, flags, mode=0o600):
         raise
 
 
-def token_dir(create=False):
-    home = Path.home()
-    homefd = safe_dir(home)
-    os.close(homefd)
-    config = home / '.config'
+_fallback_notice_shown = False
+_storage_session = contextvars.ContextVar('civitai_storage_session', default=None)
+
+
+def notice_fallback():
+    global _fallback_notice_shown
+    session = _storage_session.get()
+    shown = session.get('notice_shown', False) if session is not None else _fallback_notice_shown
+    if not shown:
+        print('Using ~/.civitai-safe for private local settings; ~/.config/civitai-safe is not used.',
+              file=sys.stderr)
+        if session is not None:
+            session['notice_shown'] = True
+        else:
+            _fallback_notice_shown = True
+
+
+def open_private_state_dir(parentfd, name, create):
+    """Open a private direct child of an already-checked directory."""
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parentfd)
+        except FileExistsError:
+            pass
     try:
-        configfd = safe_dir(config, create_last=create)
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parentfd)
     except FileNotFoundError:
         if create:
             raise
         return None
-    os.close(configfd)
     try:
-        fd = safe_dir(config / 'civitai-safe', create_last=create)
-    except FileNotFoundError:
-        if create:
-            raise
-        return None
-    st = os.fstat(fd)
-    if st.st_mode & 0o077:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise SafeError('Private settings directory must be owned by you and private (0700).')
+        return fd
+    except BaseException:
         os.close(fd)
-        raise SafeError('Token directory must have private permissions (0700).')
-    return fd
+        raise
+
+
+def token_dir(create=False):
+    """Select one private state directory without changing other permissions."""
+    home_path = os.path.abspath(str(Path.home()))
+    homefd = safe_dir(home_path)
+    configfd = None
+    session = _storage_session.get()
+    try:
+        home_info = os.fstat(homefd)
+        home_identity = (home_path, home_info.st_dev, home_info.st_ino)
+        if session is not None:
+            previous_home = session.setdefault('home', home_identity)
+            if previous_home != home_identity:
+                raise SafeError('Home directory changed during this run.')
+        pinned = session.get('backend') if session is not None else None
+        def check_home():
+            current = os.fstat(homefd)
+            if current.st_uid != os.geteuid() or current.st_mode & 0o022:
+                raise SafeError('Home directory became unsafe during this run.')
+            other = safe_dir(home_path)
+            try:
+                reopened = os.fstat(other)
+                if (current.st_dev, current.st_ino) != (reopened.st_dev, reopened.st_ino):
+                    raise SafeError('Home directory changed during this run.')
+            finally:
+                os.close(other)
+
+        def check_config(parentfd):
+            now = os.fstat(parentfd)
+            actual = os.stat('.config', dir_fd=homefd, follow_symlinks=False)
+            if (now.st_uid != os.geteuid() or now.st_mode & 0o022 or
+                    (now.st_dev, now.st_ino) != (actual.st_dev, actual.st_ino)):
+                raise SafeError('Configuration directory changed or became unsafe during this run.')
+
+        def select(backend, parentfd, name):
+            if session is not None:
+                session['backend'] = backend
+            check_home()
+            if backend == 'config':
+                check_config(parentfd)
+            statefd = open_private_state_dir(parentfd, name, create)
+            try:
+                if session is not None:
+                    previous = session.get('state_identity')
+                    if statefd is None:
+                        if previous is not None:
+                            raise SafeError('Private settings directory disappeared during this run.')
+                    else:
+                        info = os.fstat(statefd)
+                        identity = (info.st_dev, info.st_ino)
+                        if previous is not None and previous != identity:
+                            raise SafeError('Private settings directory changed during this run.')
+                        session['state_identity'] = identity
+                if statefd is not None:
+                    current = os.fstat(statefd)
+                    actual = os.stat(name, dir_fd=parentfd, follow_symlinks=False)
+                    if (not stat.S_ISDIR(actual.st_mode) or current.st_uid != os.geteuid() or
+                            current.st_mode & 0o077 or
+                            (current.st_dev, current.st_ino) != (actual.st_dev, actual.st_ino)):
+                        raise SafeError('Private settings directory changed or became unsafe during this run.')
+                if backend == 'config':
+                    check_config(parentfd)
+                check_home()
+                return statefd
+            except BaseException:
+                if statefd is not None:
+                    os.close(statefd)
+                raise
+
+        # Once created, the fallback stays selected even if .config is repaired.
+        # This avoids silently switching back to older token/preference data.
+        if pinned == 'fallback' or (pinned is None and exists_at(homefd, '.civitai-safe')):
+            notice_fallback()
+            return select('fallback', homefd, '.civitai-safe')
+        if pinned == 'config' and exists_at(homefd, '.civitai-safe'):
+            raise SafeError('A fallback settings directory appeared during this run; restart before saving settings.')
+        try:
+            if create:
+                try:
+                    os.mkdir('.config', 0o700, dir_fd=homefd)
+                except FileExistsError:
+                    pass
+            configfd = os.open('.config', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                               dir_fd=homefd)
+        except FileNotFoundError:
+            if create:
+                raise
+            check_home()
+            if session is not None:
+                if session.get('config_identity') is not None:
+                    raise SafeError('Configuration directory disappeared during this run.')
+                session['backend'] = 'config'
+            return None
+        info = os.fstat(configfd)
+        if info.st_uid != os.geteuid():
+            raise SafeError('Configuration directory must be owned by you.')
+        config_identity = (info.st_dev, info.st_ino)
+        if session is not None and pinned == 'config':
+            previous = session.setdefault('config_identity', config_identity)
+            if previous != config_identity:
+                raise SafeError('Configuration directory changed during this run.')
+        if info.st_mode & 0o022:
+            if pinned == 'config':
+                raise SafeError('Configuration directory became unsafe during this run.')
+            notice_fallback()
+            return select('fallback', homefd, '.civitai-safe')
+        if session is not None:
+            session['config_identity'] = config_identity
+        return select('config', configfd, 'civitai-safe')
+    finally:
+        if configfd is not None:
+            os.close(configfd)
+        os.close(homefd)
 
 
 def read_saved_token():
@@ -1477,6 +1607,7 @@ def main(argv=None):
         return 1
     queue = []
     token = ''
+    storage_cookie = _storage_session.set({})
     try:
         token = obtain_token()
         nsfw = select_nsfw_mode(args.nsfw)
@@ -1506,6 +1637,7 @@ def main(argv=None):
         print('Error: operation failed; check access, network, disk space, and local state. Partial files were retained if created.', file=sys.stderr)
         return 1
     finally:
+        _storage_session.reset(storage_cookie)
         try:
             if queue:
                 print_queue_results(queue, token)
