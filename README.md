@@ -15,6 +15,8 @@ python3 civitai_download.py --nsfw
 
 Interrupted downloads can resume when safe.
 
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/alicevi404)
+
 ## License
 
 Based on [ashleykleynhans/civitai-downloader](https://github.com/ashleykleynhans/civitai-downloader),
