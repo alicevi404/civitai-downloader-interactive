@@ -10,6 +10,8 @@ including upstream commit `a95f91dc4de050696e0ec2405e3ae5c57e5faacf`. The fork
 was modified in December 2026. It is distributed under GPL-3.0 without warranty;
 see [LICENSE](LICENSE).
 
+Acknowledgment (2026): Thanks to Ashley Kleynhans for the original project.
+
 This development baseline is not a finished release. `civitai_download.py` is
 the newer interactive downloader; the original `download.py` remains for
 reference and does not include its safety checks. Do not use old installation
