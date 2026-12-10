@@ -1,42 +1,68 @@
 # Civitai Downloader Interactive
 
-A work-in-progress, ComfyUI-first command-line downloader for Linux. This fork
-is based on [ashleykleynhans/civitai-downloader](https://github.com/ashleykleynhans/civitai-downloader),
-including upstream commit `a95f91dc4de050696e0ec2405e3ae5c57e5faacf`. It is
-licensed under GPL-3.0; see [LICENSE](LICENSE).
+A work-in-progress, ComfyUI-first command-line downloader for Linux. It supports
+an interactive queue, destination suggestions, safe-resume checks, and terminal
+progress. It shows available trigger words and usage settings without creating
+model metadata files.
+
+This fork is based on [ashleykleynhans/civitai-downloader](https://github.com/ashleykleynhans/civitai-downloader),
+including upstream commit `a95f91dc4de050696e0ec2405e3ae5c57e5faacf`. The fork
+was modified in December 2026. It is distributed under GPL-3.0 without warranty;
+see [LICENSE](LICENSE).
 
 This development baseline is not a finished release. `civitai_download.py` is
 the newer interactive downloader; the original `download.py` remains for
 reference and does not include its safety checks. Do not use old installation
 instructions that download the upstream script.
 
-## Current baseline
+## Setup
 
-Python 3.10 or newer on Linux is required. For example, create a separate
-environment and install the pinned dependencies with `uv`:
+Use a local checkout with Python 3.10 or newer on Linux. Keep
+`civitai_download.py`, `comfy_discovery.py`, `comfy_extra_paths.py` and
+`nsfw_preferences.py` together. A separate environment keeps the pinned
+dependencies apart from ComfyUI. From the project directory:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+Alternatively, with `uv` already installed:
 
 ```bash
 uv venv .venv
 uv pip install --python .venv/bin/python -r requirements.txt
-.venv/bin/python -m unittest discover -s tests -v
 ```
 
-To experiment, start the script and choose a model folder:
+## Run the downloader
+
+You need a Civitai API token and an interactive terminal for the hidden token
+prompt. Create a token in your [Civitai account](https://civitai.com/user/account).
+Start the script from the checkout:
 
 ```bash
 .venv/bin/python civitai_download.py
 ```
 
+Enter the token, select the NSFW mode, then provide your model input. Choose a
+version when the link does not specify one, then select a file and destination.
+Review the queue before confirming.
+Use `--nsfw` or `--no-nsfw` to select the mode without the interactive question.
+For all options, run `.venv/bin/python civitai_download.py --help`.
+
+## Queue and review
+
 Enter one model page URL or numeric model-version ID, or a comma-separated list
-of up to 32 entries. For example: `12345, 67890`. Select a version, file and
-destination for each item, then review the whole queue and confirm once. The
-default confirmation is no. Downloads run sequentially; failures and existing
+of up to 32 entries. For example: `12345, 67890` represents two version IDs,
+not model IDs. Select a file and destination for each item, then review the
+whole queue and confirm once. The default confirmation is no. Downloads run
+sequentially; failures and existing
 files are reported per item, and other independent items can continue. If all
 items already exist, no download confirmation is needed. Existing files are
 skipped, not verified. Exit status is 0 for downloads and skips without errors,
-1 for failures or cancellation, and 130 for interruption. If a file appears
-during a transfer, it is not overwritten; that item fails and its partial is
-retained for inspection.
+1 for failures or cancellation, 2 for argument errors, and 130 for interruption.
+If a file appears during a transfer, it is not overwritten; that item fails
+and its partial is retained for inspection.
 
 URLs can themselves contain commas. Put such URLs in double quotes. Also quote
 any URL followed by another entry if they could be interpreted as a single
@@ -53,6 +79,8 @@ The review notes existing partial state. Confirming the queue permits a matching
 partial to resume if its safety checks pass; otherwise that item fails without
 resetting or deleting its partial. An unexpected error or interruption stops the
 queue. Check the reported final and partial files before retrying a failed item.
+
+## ComfyUI destinations
 
 The script checks a small set of common ComfyUI locations and suggests model
 roots that have the expected installation files. It does not scan the whole
@@ -94,13 +122,14 @@ read-only suggestions; when alternatives exist, choose the destination. Only
 existing configured directories that pass the ownership, permissions and
 no-symlink checks are selectable. Configuration files must also be reached
 without symlinks. YAML aliases, anchors and explicit tags are not supported;
-malformed or unsafe configs are refused. Only `$HOME` and `~` are expanded in
-`base_path` to avoid exposing other environment variables. That value comes
-from the downloader's environment, which may differ from ComfyUI's service.
-User-entered paths cannot contain `..` segments.
+malformed or unsafe configs are refused. In `base_path`, `~` and `~username`
+are expanded, but only `$HOME` and `${HOME}` environment variables are allowed.
+The downloader's environment may differ from ComfyUI's service. User-entered
+paths cannot contain `..` segments.
 
 If a configuration is unsupported, use `--ignore-extra-paths` and verify the
-destination yourself. This deliberately skips all configured extra paths.
+destination yourself. This deliberately skips all configured extra paths and
+cannot be combined with `--extra-model-paths-config`.
 
 The script cannot discover ComfyUI's runtime flags or custom-node configuration
 automatically. Provide any additional config explicitly, or choose an existing
@@ -115,6 +144,8 @@ the checks can still race with the transfer.
 An exact manually entered directory without a category is not compared with
 other ComfyUI paths. Check the running ComfyUI configuration when in doubt.
 
+## Token and local settings
+
 A hidden token prompt defaults to memory-only storage. Optional local token
 storage is plaintext in a user-only configuration directory. Normally this is
 `~/.config/civitai-safe`, provided the home and `.config` directories are
@@ -125,14 +156,28 @@ change permissions on, or delete data in the unsafe `.config`. Once the fallback
 directory exists, the script keeps using it even if `.config` is later secured;
 it reports the fallback at startup. A fallback directory must be user-owned and
 private, and symlink components are refused. Never put tokens in the repository.
+An unsafe home, a foreign-owned `.config`, or a symlinked `.config` without an
+existing fallback is refused. If a token is already stored, a different token
+entered for a run is memory-only and does not replace it. The interactive script
+does not use the original `download.py` token file or token environment variable.
+
+## Download safety and resume
+
 Check the version, file and destination before confirming.
 The script refuses to overwrite a final file, checks transfers and verifies a
 published SHA-256 when available. A matching hash does not prove a model is
-safe. Archive downloads are refused and nothing is extracted or loaded.
+safe. Recognized archive extensions, metadata and signatures are rejected, but
+this is not a complete archive detector. Nothing is extracted or loaded.
 Partial downloads and their `.part.meta` safety state can remain in the
 destination after an interruption or failure. New downloads do not create a
 separate lock file. The destination must be user-owned, not group/world-writable,
 and its path cannot contain symlinks.
+
+Resume requires matching partial data and state. An incomplete, nonempty partial
+also needs a strong server ETag and a matching validated range response. The
+script keeps a 256 MiB free-space reserve and requires Linux `/proc/self/fd`
+and filesystem hard-link support for secure final-file promotion. Connections
+do not use HTTP proxies and reject resolved non-public addresses.
 
 The script locks the destination directory during a transfer, so cooperating
 copies of this version allow only one download at a time into that directory.
@@ -142,7 +187,8 @@ do not assume coordination across machines or containers without testing the
 shared filesystem. If a directory lock cannot be acquired, the download fails
 without writing a partial file.
 
-Older versions use a different per-file `.part.lock` protocol. Stop all older
+Earlier interactive versions used a different per-file `.part.lock` protocol;
+the original `download.py` does not use either protocol. Stop all older
 downloader processes and do not use them on the same destination while using
 this version; the protocols cannot coordinate. Old `.part.lock` files are left
 untouched. Remove an old lock file manually only after verifying no older
@@ -180,15 +226,25 @@ leaves the selected origin. Metadata redirects cannot leave that origin.
 The model review line shows `NSFW MODE` in red on supported terminals, or as
 plain text otherwise; set `NO_COLOR` to disable color. This label identifies the
 mode, not the model's content rating. Civitai account permissions and regional
-restrictions still apply; neither mode is a guaranteed content filter. Public
-endpoints were checked, but authenticated `.red` downloads need testing with
-the user's own permitted account. Changing modes can prevent a partial download
-from resuming because its request URL no longer matches the saved identity.
+restrictions still apply; neither mode is a guaranteed content filter. Changing
+modes can prevent a partial download from resuming because its request URL no
+longer matches the saved identity.
 
 The terminal progress bar shows the filename, transferred bytes, speed and
 elapsed time. It shows a percentage and estimated remaining time when the
 server provides a total size. A complete bar means transfer is complete;
 the file is checked before it is saved. Non-terminal output uses plain updates.
+
+## Tests
+
+Run the offline tests from the project directory:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+The suite uses mocked services and local sockets. One TLS test is skipped when
+the `openssl` command is unavailable; the tests also expect a usable trust store.
 
 ## Planned, not yet implemented
 

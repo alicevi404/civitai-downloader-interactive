@@ -3,8 +3,8 @@
 
 Upstream: https://github.com/ashleykleynhans/civitai-downloader, commit
  a95f91dc4de050696e0ec2405e3ae5c57e5faacf; distributed under GPL-3.0.
-See upstream/LICENSE in the source project, or LICENSE in an installed copy,
-for the complete license. This adaptation is also GPL-3.0; no warranty.
+See LICENSE at the repository root for the complete license. This adaptation
+is also GPL-3.0; no warranty.
 This adaptation was modified on 9 December 2026.
 """
 import argparse

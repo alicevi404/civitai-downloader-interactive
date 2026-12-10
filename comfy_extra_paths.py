@@ -2,6 +2,7 @@
 
 Resolution follows ComfyUI's utils/extra_config.py: base_path is expanded and
 made relative to the config file, and category values are newline-separated.
+Reference: https://github.com/comfyanonymous/ComfyUI/blob/master/utils/extra_config.py
 Unusual YAML constructs are rejected instead of interpreted.
 """
 import os
